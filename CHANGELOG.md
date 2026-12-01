@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-01
+
 ### Added
 
 - `/heeded:close` ends a stream that is not going to be merged, such
