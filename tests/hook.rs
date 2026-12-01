@@ -1168,7 +1168,11 @@ fn a_session_started_in_a_worktree_is_a_stream_with_its_own_handoff() {
     assert!(!told.contains("blank"));
 
     assert_eq!(read(&repo.join(HANDOFF)), "# Handoff\n");
-    assert_eq!(read(&tree.join(HANDOFF)), "# Handoff\n");
+    // git checked this copy out, with the platform's line endings
+    assert_eq!(
+        read(&tree.join(HANDOFF)).replace("\r\n", "\n"),
+        "# Handoff\n"
+    );
     assert!(main.journal().is_empty());
     assert_eq!(main.stop().status, 0);
     assert_eq!(
