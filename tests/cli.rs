@@ -366,7 +366,7 @@ fn streams_lists_each_line_of_work_until_it_is_folded_in_and_dropped() {
 
     let side = lab.stream(&repo, "side", "side");
     let other = lab.stream(&repo, "other", "other");
-    let home = repo.join(".heeded/streams/side");
+    let home = PathBuf::from(native(&repo, ".heeded/streams/side"));
     let handoff = home.join("handoff.md");
     let commit = |at: &Path, message: &str| {
         git(at, &["add", "-A"]);

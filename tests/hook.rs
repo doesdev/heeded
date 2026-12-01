@@ -1195,8 +1195,8 @@ fn a_worktree_of_a_repo_with_hidden_notes_is_a_stream_kept_in_the_main_checkout(
     git(&repo, &["worktree", "add", "-q", "-b", "feature/side", &at]);
     assert!(!exists(&tree.join(MARKER)));
     let side = lab.session(&tree, "side");
-    let home = repo.join(".heeded/streams/feature-side");
-    let handoff = home.join("handoff.md");
+    let handoff =
+        std::path::PathBuf::from(native(&repo, ".heeded/streams/feature-side/handoff.md"));
     let wrote = |text: &str| {
         std::fs::write(&handoff, text).unwrap();
         side.hook(
@@ -1287,7 +1287,7 @@ fn private_notes_keep_every_worktrees_handoff_and_a_fresh_clone_has_none() {
     git(&repo, &["add", "-A"]);
     git(&repo, &["commit", "-q", "-m", "Stamp"]);
     let side = lab.stream(&repo, "side", "side");
-    let handoff = repo.join(".private/streams/side/handoff.md");
+    let handoff = std::path::PathBuf::from(native(&repo, ".private/streams/side/handoff.md"));
 
     // the marker and the notes came with the branch; the private folder
     // exists only in the main checkout
