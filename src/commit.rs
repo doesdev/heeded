@@ -37,6 +37,9 @@ static GH: LazyLock<Regex> =
     LazyLock::new(|| re(r"\bgh\s+(release\s+(create|upload|edit|delete)|pr\s+(create|merge))\b"));
 static CONFIG: LazyLock<Regex> = LazyLock::new(|| re(r#"\bheeded(?:\.js)?["']?\s+config\b"#));
 static SHOW: LazyLock<Regex> = LazyLock::new(|| re(r"--show\b"));
+// closing a stream with leave to throw away what it holds
+static DISCARD: LazyLock<Regex> =
+    LazyLock::new(|| re(r#"\bheeded(?:\.exe)?["']?\s+stream\s+close\b[^|;&\n]*--discard\b"#));
 static LAND: LazyLock<Regex> = LazyLock::new(|| re(r#"\bheeded(?:\.exe)?["']?\s+stream\s+land\b"#));
 static ADDS: LazyLock<Regex> = LazyLock::new(|| {
     re(&format!(
@@ -179,9 +182,10 @@ fn spoken(command: &str) -> String {
 pub fn classify(command: &str) -> Vec<&'static str> {
     let command = spoken(command);
     let command = command.as_str();
-    let acts: [(&str, bool); 7] = [
+    let acts: [(&str, bool); 8] = [
         ("commit", COMMIT.is_match(command)),
         ("land", LAND.is_match(command)),
+        ("discard", DISCARD.is_match(command)),
         ("push", PUSH.is_match(command)),
         ("push", tags_write(command)),
         ("push", PUBLISH.is_match(command)),
@@ -455,6 +459,9 @@ mod tests {
         let cases: &[(&str, &[&str])] = &[
             ("git commit -m \"x\"", &["commit"]),
             ("heeded stream land", &["land"]),
+            ("heeded stream close", &[]),
+            ("heeded stream close review --discard", &["discard"]),
+            ("heeded stream close --discard", &["discard"]),
             ("cd wt && heeded stream land search", &["land"]),
             ("heeded stream start search", &[]),
             ("git -C sub commit --amend", &["commit"]),

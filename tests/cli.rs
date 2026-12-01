@@ -497,7 +497,9 @@ fn streams_lists_each_line_of_work_until_it_is_folded_in_and_dropped() {
     git(&repo, &["branch", "-q", "-D", "other"]);
     let board = lab.bin(&repo, &["streams"]).stdout;
     assert!(board.contains("- other: branch other, which is gone"));
-    assert!(board.contains("  Done with: `other`: its branch is gone."));
+    assert!(board.contains(
+        "  Done with: `other`: its branch is gone, and nothing was handed off in it. Run"
+    ));
     assert_eq!(lab.bin(&repo, &["streams", "--drop", "other"]).status, 0);
     assert!(lab.bin(&repo, &["streams"]).stdout.contains("No streams."));
 }
@@ -677,6 +679,182 @@ fn stream_start_makes_a_worktree_ready_and_land_brings_it_back() {
     let board = lab.bin(&repo, &["streams"]).stdout;
     assert!(!board.contains("- feature-search:"));
     assert!(board.contains("- by-claude:") && board.contains("- by-name:"));
+}
+
+#[test]
+fn stream_close_ends_a_review_and_loses_nothing_unasked() {
+    let lab = Lab::new("stream-close");
+    let repo = lab.repo(false);
+    assert_eq!(lab.bin(&repo, &["init"]).status, 0);
+    let commit = |at: &Path, message: &str| {
+        git(at, &["add", "-A"]);
+        git(at, &["commit", "-q", "-m", message]);
+    };
+    let ran = |at: &Path, args: &[&str]| {
+        let done = lab.bin(at, args);
+        assert_eq!(done.status, 0, "{args:?}: {}", done.stderr);
+        done.stdout
+    };
+    let tree = repo.join(".worktrees").join("pr");
+    let home = PathBuf::from(native(&repo, ".heeded/streams/pr"));
+
+    // someone else's branch: on a remote, fetched, with no branch here
+    let origin = lab.dir("origin");
+    git(&origin, &["init", "-q", "--bare"]);
+    git(
+        &repo,
+        &["remote", "add", "origin", &origin.display().to_string()],
+    );
+    git(&repo, &["checkout", "-q", "-b", "pr"]);
+    write(&repo, "theirs.txt", "theirs\n");
+    commit(&repo, "Their work");
+    git(&repo, &["push", "-q", "origin", "pr"]);
+    git(&repo, &["checkout", "-q", "-"]);
+    git(&repo, &["branch", "-q", "-D", "pr"]);
+    git(&repo, &["fetch", "-q", "origin"]);
+
+    // starting a stream on it checks it out, tracking theirs
+    ran(&repo, &["stream", "start", "pr"]);
+    assert!(exists(&tree.join("theirs.txt")));
+    assert_eq!(
+        git_out(&tree, &["rev-parse", "--abbrev-ref", "pr@{upstream}"]).trim(),
+        "origin/pr"
+    );
+
+    // looked at and left untouched: closing it loses nothing, asks for
+    // nothing, and leaves the project nothing to record
+    let closed = ran(&tree, &["stream", "close"]);
+    assert!(closed.starts_with("Closed: stream pr will not be merged.\n"));
+    assert!(closed.contains("Leave the worktree"));
+    assert!(!closed.contains("heeded:handoff"));
+    assert!(exists(&tree), "not from inside the worktree");
+    let told = ran(&repo, &["moves"]);
+    assert!(told.contains(
+        "- `pr`: it was closed without merging, and nothing was handed off in it. Run \
+`heeded streams --drop pr`."
+    ));
+    let dropped = ran(&repo, &["streams", "--drop", "pr"]);
+    assert_eq!(
+        dropped,
+        format!(
+            "removed {}\nremoved branch pr\nremoved {}\n",
+            tree.display(),
+            home.display()
+        )
+    );
+    assert!(!exists(&tree) && !exists(&home));
+    assert!(git_out(&repo, &["branch", "--list", "pr"]).is_empty());
+    assert!(!git_out(&repo, &["branch", "-r", "--list", "origin/pr"]).is_empty());
+
+    // tried something out: closing would lose it, so it is refused until
+    // the owner lets it go
+    ran(&repo, &["stream", "start", "pr"]);
+    write(&tree, "trial.txt", "trial\n");
+    let refused = lab.bin(&repo, &["stream", "close", "pr"]);
+    assert_eq!(refused.status, 1);
+    assert!(
+        refused
+            .stderr
+            .contains("would lose work not committed (trial.txt)")
+    );
+    assert!(refused.stderr.contains("heeded stream close pr --discard"));
+    commit(&tree, "A trial");
+    let refused = lab.bin(&repo, &["stream", "close", "pr"]);
+    assert!(
+        refused
+            .stderr
+            .contains("1 commit on no other branch or remote here")
+    );
+    assert!(exists(&tree.join("trial.txt")));
+    let closed = ran(&repo, &["stream", "close", "pr", "--discard"]);
+    assert_eq!(
+        closed,
+        format!(
+            "Closed: stream pr will not be merged.\nremoved {}\nremoved branch pr\nremoved {}\n",
+            tree.display(),
+            home.display()
+        )
+    );
+    assert!(!exists(&tree));
+
+    // found something: the handoff is kept for the project's to carry
+    ran(&repo, &["stream", "start", "pr"]);
+    let side = lab.session(&repo, "reviewer");
+    let at = |event: &str, extra: serde_json::Value| {
+        let mut input = json!({ "cwd": tree.display().to_string() });
+        input
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        side.hook(event, input)
+    };
+    at("SessionStart", json!({}));
+    let handoff = home.join("handoff.md");
+    std::fs::write(
+        &handoff,
+        "# Handoff\n\nLast session: now (test)\n\n## Open\n\n- A bug.\n",
+    )
+    .unwrap();
+    at(
+        "PostToolUse",
+        json!({ "tool_name": "Write", "tool_input": { "file_path": handoff.display().to_string() } }),
+    );
+    let closed = ran(&repo, &["stream", "close", "pr"]);
+    assert!(closed.contains(&format!("removed {}\nremoved branch pr\n", tree.display())));
+    assert!(closed.contains("heeded:handoff"));
+    assert!(closed.contains("`heeded streams --drop pr` removes the stream's folder."));
+    assert!(exists(&handoff));
+    let told = ran(&repo, &["moves"]);
+    assert!(told.contains(&format!(
+        "- `pr`: it was closed without merging. Read {}, carry",
+        handoff.display()
+    )));
+    assert_eq!(
+        ran(&repo, &["streams", "--drop", "pr"]),
+        format!("removed {}\n", home.display())
+    );
+
+    // a new branch can start where it is told to, and a merged stream is
+    // dropped, not closed
+    let first = git_out(&repo, &["rev-list", "--max-parents=0", "HEAD"]);
+    ran(&repo, &["stream", "start", "old", "--from", first.trim()]);
+    let old = repo.join(".worktrees").join("old");
+    assert_eq!(git_out(&old, &["rev-parse", "HEAD"]), first);
+    assert!(
+        lab.bin(&repo, &["stream", "close"])
+            .stderr
+            .contains("name one: heeded stream close <name>")
+    );
+}
+
+#[test]
+fn closing_a_stream_with_tracked_notes_keeps_what_it_handed_off() {
+    let lab = Lab::new("close-tracked");
+    let repo = lab.repo(false);
+    assert_eq!(lab.bin(&repo, &["init", "--tracked"]).status, 0);
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "Stamp"]);
+    assert_eq!(lab.bin(&repo, &["stream", "start", "review"]).status, 0);
+    let tree = repo.join(".worktrees").join("review");
+
+    // the stream's folder is in its own worktree, which is about to go
+    let theirs = tree.join(".heeded/streams/review/handoff.md");
+    assert!(exists(&theirs));
+    let found = "# Handoff\n\nLast session: now (test)\n\n## Open\n\n- A bug.\n";
+    std::fs::write(&theirs, found).unwrap();
+
+    let closed = lab.bin(&repo, &["stream", "close", "review"]);
+    assert_eq!(closed.status, 0, "{}", closed.stderr);
+    assert!(!exists(&tree));
+    let kept = repo.join(".heeded/streams/review/handoff.md");
+    assert_eq!(read(&kept), found);
+    let told = lab.bin(&repo, &["moves"]).stdout;
+    assert!(told.contains(&format!(
+        "- `review`: it was closed without merging. Read {}, carry",
+        native(&repo, ".heeded/streams/review/handoff.md")
+    )));
+    assert_eq!(lab.bin(&repo, &["streams", "--drop", "review"]).status, 0);
+    assert!(!exists(&kept));
 }
 
 #[test]

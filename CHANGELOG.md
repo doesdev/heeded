@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+### Added
+
+- `/heeded:close` ends a stream that is not going to be merged, such
+  as a pull request review, and cleans up after it: worktree, local
+  branch and folder. It only runs when you type it.
+- `heeded stream close [name]` is the command under it. It refuses
+  while closing would lose work that is not committed or not on any
+  other branch or remote, and `--discard` always needs your OK. A
+  stream nobody handed off in leaves the project nothing to record.
+- `heeded stream start <branch>` checks out a branch that is only on a
+  remote, tracking it, so a stream can be a review of someone else's
+  work. `--from <ref>` starts a new branch somewhere else.
+
 ## [0.19.0] - 2026-12-01
 
 ### Added

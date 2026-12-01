@@ -188,6 +188,7 @@ fn every_skill_runs_the_binary_by_name() {
         ("retro", "heeded retro"),
         ("stream", "heeded stream start"),
         ("land", "heeded stream land"),
+        ("close", "heeded stream close"),
     ] {
         let skill = read(&Path::new("skills").join(name).join("SKILL.md")).replace("\r\n", "\n");
 

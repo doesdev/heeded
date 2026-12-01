@@ -60,6 +60,7 @@ heeded moves [dir]                  # what changed since the last handoff
 heeded streams [dir]                # the lines of work under way
 heeded stream start <branch>        # a worktree made ready for a stream
 heeded stream land [name]           # a finished stream into the main branch
+heeded stream close [name]          # end one that is not to be merged
 heeded decision "<title>"           # start the next decision record
 heeded retro --task ... --outcome ... --class ...   # log how a task went
 heeded config                       # step through your settings
@@ -67,9 +68,9 @@ heeded help [command]
 ```
 
 In a session the same things are `/heeded:init`,
-`/heeded:handoff` and `/heeded:retro`, and `/heeded:stream` and
-`/heeded:land` start and finish a line of work in its own
-worktree.
+`/heeded:handoff` and `/heeded:retro`. `/heeded:stream` starts a
+line of work in its own worktree, `/heeded:land` merges it back,
+and `/heeded:close` ends one that is not to be merged.
 
 ## What a stamped repo has
 
@@ -133,7 +134,7 @@ whatever branch it is on.
 Streams came in 0.18.0. They are tested against real worktrees
 with hook events played back, and have had little real use yet.
 
-### From a session: two skills
+### From a session: three skills
 
 In a session in the main checkout, with the task in mind:
 
@@ -169,10 +170,32 @@ stream's work reaches the main branch, so it is yours to call,
 and `heeded stream land` goes by `permission.commit` as a commit
 would.
 
+Not every stream ends in a merge. To review someone's branch,
+fetch it and start a stream on its name: the worktree is a
+checkout of theirs. When you are done looking:
+
+```
+/heeded:close
+```
+
+It ends the stream and cleans up after it: worktree, local branch
+and folder. If the review found something and the session wrote
+it into the stream's handoff, that is carried into the project's
+handoff first. If nothing was handed off, the project has nothing
+to record and nothing is asked for.
+
+Closing never throws work away by itself. If the stream holds
+work not committed, or commits that are on no other branch or
+remote here, `heeded stream close` refuses and says what. The
+session asks you, and only with your say runs it with
+`--discard`, which heeded asks you to confirm whatever your
+settings. `/heeded:close`, like `/heeded:land`, only runs when
+you type it.
+
 A session started in the worktree itself, and not moved there by
-`/heeded:stream`, can land but cannot follow the work back. It
-stops after landing, and the next session in the main checkout is
-asked to finish.
+`/heeded:stream`, can land or close but cannot follow the work
+back. It stops there, and the next session in the main checkout
+is asked to finish.
 
 ### By hand, from start to finish
 

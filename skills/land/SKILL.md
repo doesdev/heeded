@@ -5,7 +5,9 @@ argument-hint: "[stream]"
 disable-model-invocation: true
 ---
 
-Landing puts a stream's work on the main checkout's branch. That
+Landing puts a stream's work on the main checkout's branch. (A
+stream that is not to be merged, such as a review, is ended
+with the heeded:close skill instead.) That
 is the owner's call, so do it only when asked, and stop at the
 first thing that goes wrong: say what, and leave the rest.
 

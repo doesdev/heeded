@@ -369,13 +369,15 @@ install --path` in a checkout). If the command is missing, stop and tell the own
         let what = |act: &str| match act {
             "commit" => "a commit",
             "land" => "merging a stream into the main checkout",
+            "discard" => "throwing away what a stream holds",
             "push" => "something that leaves the machine",
             _ => "changing heeded settings",
         };
         // landing puts commits on the main checkout's branch, so it goes
         // by the say on commits; there is no message or index to check
         let given = |act: &str| match act {
-            "settings" => "ask",
+            // work thrown away cannot be had back: always the owner's say
+            "settings" | "discard" => "ask",
             "land" => settings["permission"]["commit"].as_str().unwrap_or("ask"),
             _ => settings["permission"][act].as_str().unwrap_or("ask"),
         };

@@ -1,6 +1,6 @@
 # Plan: heeded as a portable workflow plugin
 
-Last updated: 2026-12-01T15:51Z
+Last updated: 2026-12-01T18:37Z
 
 ## Why this repo, why now
 
@@ -212,6 +212,8 @@ One record each in `docs/decisions/`:
     and branch too.
 38. 0038: the Cursor adapter corrected against open-source
     plugins that run there; `streams.worktrees`; `debug.trace`.
+39. 0039: `heeded stream close` and `/heeded:close` end a stream
+    without merging; `start` checks out a remote branch.
 
 ## Constraints added on 2026-10-09
 
