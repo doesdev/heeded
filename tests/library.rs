@@ -416,9 +416,13 @@ fn the_claude_adapter_turns_its_hook_input_into_a_common_event() {
 // Cursor sessions (decision 0038), not Cursor's documentation
 #[test]
 fn the_cursor_adapter_reads_what_real_sessions_send() {
+    // an absolute path as this platform writes one, as Cursor sends them
+    let ws = Path::new(if cfg!(windows) { "C:\\ws" } else { "/ws" });
+    let said = |path: &Path| path.display().to_string();
+    let src = ws.join(".worktrees").join("x").join("src");
     let common = json!({
         "conversation_id": "conv", "generation_id": "gen", "model": "default",
-        "cursor_version": "2026.02.13-41ac335", "workspace_roots": ["/ws"],
+        "cursor_version": "2026.02.13-41ac335", "workspace_roots": [said(ws)],
         "user_email": "a@b.c", "transcript_path": null
     });
     let sent = |extra: Value| {
@@ -434,30 +438,36 @@ fn the_cursor_adapter_reads_what_real_sessions_send() {
     // StrReplace; where it happened is the file's folder
     let edit = sent(json!({
         "hook_event_name": "postToolUse", "tool_name": "StrReplace",
-        "tool_input": { "path": "/ws/.worktrees/x/src/a.rs", "old_string": "a", "new_string": "b" },
+        "tool_input": { "path": said(&src.join("a.rs")), "old_string": "a", "new_string": "b" },
         "tool_use_id": "call_1\nctc_1"
     }));
     assert_eq!(edit.tool.as_deref(), Some("Edit"));
-    assert_eq!(edit.input["file_path"], json!("/ws/.worktrees/x/src/a.rs"));
-    assert_eq!(edit.cwd.as_deref(), Some("/ws/.worktrees/x/src"));
+    assert_eq!(edit.input["file_path"], json!(said(&src.join("a.rs"))));
+    assert_eq!(edit.cwd, Some(said(&src)));
     assert_eq!(edit.call.as_deref(), Some("call_1\nctc_1"));
-    assert_eq!(edit.dir, "/ws");
+    assert_eq!(edit.dir, said(ws));
     let write = sent(json!({
         "hook_event_name": "postToolUse", "tool_name": "Write",
-        "tool_input": { "file_path": "/ws/a.rs", "content": "x" }
+        "tool_input": { "file_path": said(&ws.join("a.rs")), "content": "x" }
     }));
     assert_eq!(write.tool.as_deref(), Some("Write"));
-    assert_eq!(write.cwd.as_deref(), Some("/ws"));
+    assert_eq!(write.cwd, Some(said(ws)));
+    // a path that is not absolute says nothing of where
+    let loose = sent(json!({
+        "hook_event_name": "postToolUse", "tool_name": "Write",
+        "tool_input": { "file_path": "src/a.rs" }
+    }));
+    assert_eq!(loose.cwd, None);
 
     // a shell call has a description, and says where it ran only if told to
     let shell = sent(json!({
         "hook_event_name": "postToolUse", "tool_name": "Shell",
         "tool_input": { "command": "cargo test", "description": "Run the tests",
-            "working_directory": "/ws/.worktrees/x" }
+            "working_directory": said(src.parent().unwrap()) }
     }));
     assert_eq!(shell.tool.as_deref(), Some("Bash"));
     assert_eq!(shell.input["description"], json!("Run the tests"));
-    assert_eq!(shell.cwd.as_deref(), Some("/ws/.worktrees/x"));
+    assert_eq!(shell.cwd, Some(said(src.parent().unwrap())));
     let bare = sent(json!({
         "hook_event_name": "beforeShellExecution", "command": "git commit -m x", "cwd": ""
     }));
