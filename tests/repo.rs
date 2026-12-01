@@ -169,7 +169,9 @@ fn both_plugins_are_the_crates_version_and_call_the_binary() {
             "sessionStart",
             "beforeSubmitPrompt",
             "postToolUse",
-            "stop"
+            "stop",
+            "subagentStart",
+            "subagentStop"
         ]
     );
     for hook in hooks.values().flat_map(|all| all.as_array().unwrap()) {

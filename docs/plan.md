@@ -1,6 +1,6 @@
 # Plan: heeded as a portable workflow plugin
 
-Last updated: 2026-12-01T15:32Z
+Last updated: 2026-12-01T15:51Z
 
 ## Why this repo, why now
 
@@ -210,6 +210,8 @@ One record each in `docs/decisions/`:
     `/heeded:stream` and `/heeded:land`; a session moves into a
     stream and back on a pass; `--drop` clears the worktree
     and branch too.
+38. 0038: the Cursor adapter corrected against open-source
+    plugins that run there; `streams.worktrees`; `debug.trace`.
 
 ## Constraints added on 2026-10-09
 
@@ -358,6 +360,16 @@ checkout writes the plan, or a plan per stream.
    left it unbuilt).
 
 ## On the work machine (Cursor)
+
+As of 0038 the adapter is corrected from other plugins' captured
+payloads, not from a run. The quickest check: set `debug.trace`
+in `~/.heeded/config.json`, work a few minutes in a stamped repo
+(an edit, a shell command, a subagent, a turn cut short, a stop),
+and read the trace against `src/harness.rs`. Three things it
+settles that nothing else has: which `conversation_id` a
+subagent's tool events carry, what `workspace_roots` is under
+`/worktree`, and whether the Claude Code plugin's hooks fire as
+well. What follows was written before 0038.
 
 Before trusting any adapter code: with the Claude plugin
 installed and Cursor's third-party import on, see what

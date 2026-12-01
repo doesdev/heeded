@@ -26,15 +26,20 @@ It makes the worktree from where the main checkout stands, or
 finds the one that branch already has, and prints:
 
 - `Worktree:` and the folder. Move this session there now, before
-  anything else: with the EnterWorktree tool, giving that folder
-  as `path`, or with `cd` if you have no such tool. The user
-  asking for a stream is the user asking for a worktree.
+  anything else. Look at your own tools: if you have one named
+  `EnterWorktree`, give it that folder as `path`. The user asking
+  for a stream is the user asking for a worktree. If you have no
+  such tool, as under Cursor, work there directly: run every
+  command with that folder as its working directory, and read and
+  edit files by their paths inside it, never the main checkout's
+  copies. Do not make another worktree; this is the one.
 - which handoff is this stream's, and which is the project's.
   Read the project's handoff and the plan as it says. Write only
   the stream's.
 
-From your next move in the worktree you are that stream's
-session: its handoff is the one you cannot stop without. The
+From your next move in the worktree (under Cursor, your first
+edit of a file in it) you are that stream's session: its
+handoff is the one you cannot stop without. The
 first time you write it, say what the stream is for.
 
 Then start on the task.

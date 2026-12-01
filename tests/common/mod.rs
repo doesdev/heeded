@@ -86,6 +86,8 @@ fn run(cwd: &Path, args: &[&str], env: &[(&str, &Path)], input: Option<&str>) ->
         .current_dir(cwd)
         .env_remove("CLAUDE_PROJECT_DIR")
         .env_remove("CURSOR_PROJECT_DIR")
+        // the suite may itself be run by Claude Code, which says so here
+        .env_remove("CLAUDECODE")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -163,6 +165,16 @@ impl Lab {
 
     pub fn bin(&self, cwd: &Path, args: &[&str]) -> Ran {
         run(cwd, args, &[("HEEDED_HOME", &self.home)], None)
+    }
+
+    /// As Claude Code's shell runs a command: it says who it is.
+    pub fn bin_as_claude(&self, cwd: &Path, args: &[&str]) -> Ran {
+        let env = [
+            ("HEEDED_HOME", self.home.as_path()),
+            ("CLAUDECODE", Path::new("1")),
+        ];
+
+        run(cwd, args, &env, None)
     }
 
     pub fn bin_at(&self, home: &Path, cwd: &Path, args: &[&str], input: Option<&str>) -> Ran {

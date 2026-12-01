@@ -45,10 +45,11 @@ what to do:
 
 When it says `Landed`, do what it lists, in its order:
 
-1. Leave the worktree: the ExitWorktree tool with action `keep`,
-   or `cd` to the main checkout it names. You are then the main
-   checkout's session again, and owe the project's handoff for
-   the landing. A session that was started in the worktree cannot
+1. Leave the worktree: if you have a tool named `ExitWorktree`,
+   use it with action `keep`. If you have none, as under Cursor,
+   run what follows with the main checkout it names as the
+   working directory. You are then the main checkout's session
+   again, and owe the project's handoff for the landing. A session that was started in the worktree cannot
    follow: stop here and say that the next session in the main
    checkout will be asked to finish.
 2. Rewrite the project's handoff with the heeded:handoff skill.

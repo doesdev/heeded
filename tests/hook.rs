@@ -573,6 +573,149 @@ fn the_same_gate_runs_from_cursor_shaped_hook_calls() {
     assert_eq!(call("stop", json!({})).json(), json!({}));
 }
 
+// the shapes are the ones captured from real Cursor sessions (0038)
+#[test]
+fn cursor_sessions_are_gated_through_subagents_streams_and_cut_short_turns() {
+    let lab = Lab::new("cursor-real");
+    let repo = lab.repo(false);
+    assert_eq!(lab.bin(&repo, &["init"]).status, 0);
+    let root = repo.display().to_string();
+    let sent = |conversation: &str, event: &str, extra: serde_json::Value| {
+        let mut input = json!({
+            "cursor_version": "2026.02.13-41ac335", "conversation_id": conversation,
+            "generation_id": "gen", "model": "default", "workspace_roots": [root],
+            "user_email": "someone@example.com", "transcript_path": null
+        });
+        input
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        lab.hook(&repo, None, event, input)
+    };
+    let stop =
+        |status: &str| sent("main", "stop", json!({ "status": status, "loop_count": 0 })).json();
+    let edited = |conversation: &str, file: &std::path::Path, text: &str| {
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+        sent(
+            conversation,
+            "postToolUse",
+            json!({
+                "tool_name": "StrReplace", "tool_use_id": "call_1\nctc_1",
+                "tool_input": { "path": file.display().to_string(), "old_string": "", "new_string": text }
+            }),
+        )
+    };
+
+    // every input and answer is kept while the owner's config asks for it
+    write(
+        &lab.home,
+        "config.json",
+        &json!({ "debug": { "trace": "trace.jsonl" } }).to_string(),
+    );
+    sent(
+        "main",
+        "sessionStart",
+        json!({ "session_id": "main", "is_background_agent": false }),
+    );
+    sent("main", "beforeSubmitPrompt", json!({ "prompt": "do it" }));
+
+    // an edit is StrReplace and names its file as `path`
+    edited("main", &repo.join("lib/a.rs"), "a\n");
+    // a turn the user cut short is not answered: the agent would start
+    // again unasked. What it owes is asked for at the next turn's end.
+    assert_eq!(stop("aborted"), json!({}));
+    assert_eq!(stop("error"), json!({}));
+    let asked = stop("completed");
+    assert!(
+        asked["followup_message"]
+            .as_str()
+            .unwrap()
+            .contains("- Edit lib/a.rs")
+    );
+
+    // a subagent with a conversation of its own is still its parent's:
+    // its work is owed, and the gate waits while it is out
+    sent(
+        "sub-conv",
+        "subagentStart",
+        json!({
+            "subagent_id": "sub", "subagent_type": "generalPurpose", "task": "t",
+            "parent_conversation_id": "main"
+        }),
+    );
+    edited("sub-conv", &repo.join("lib/b.rs"), "b\n");
+    assert_eq!(stop("completed"), json!({}));
+    sent(
+        "sub-conv",
+        "subagentStop",
+        json!({ "subagent_id": "sub", "parent_conversation_id": "main", "status": "completed" }),
+    );
+    let asked = stop("completed");
+    let owed = asked["followup_message"].as_str().unwrap();
+    assert!(owed.contains("- Edit lib/a.rs\n- Edit lib/b.rs"), "{owed}");
+    let by: Vec<_> = journal(&repo.join(JOURNAL))
+        .iter()
+        .map(|entry| (entry["session"].clone(), entry["agent"].clone()))
+        .collect();
+    assert!(by.contains(&(json!("main"), json!("sub-conv"))), "{by:?}");
+    edited("main", &repo.join(HANDOFF), "# Handoff\n\nDid a and b.\n");
+    assert_eq!(stop("completed"), json!({}));
+
+    // a stream: with no word on where the session is, its first edit in
+    // the worktree is what moves it there
+    let started = lab.bin(&repo, &["stream", "start", "search"]);
+    assert_eq!(started.status, 0, "{}", started.stderr);
+    let tree = repo.join(".worktrees").join("search");
+    let handoff = std::path::PathBuf::from(native(&repo, ".heeded/streams/search/handoff.md"));
+    sent(
+        "main",
+        "postToolUse",
+        json!({ "tool_name": "Shell", "tool_input": { "command": "heeded stream start search", "description": "Start the stream" } }),
+    );
+    edited("main", &tree.join("search.rs"), "search\n");
+    let asked = stop("completed");
+    let owed = asked["followup_message"].as_str().unwrap();
+    assert!(owed.contains(&handoff.display().to_string()), "{owed}");
+    assert!(owed.contains("- Edit search.rs"), "{owed}");
+
+    // and landing moves it back at its next event, wherever that is
+    git(&tree, &["add", "-A"]);
+    git(&tree, &["commit", "-q", "-m", "Add search"]);
+    sent(
+        "main",
+        "postToolUse",
+        json!({ "tool_name": "Shell", "tool_input": { "command": "git commit", "description": "Commit it",
+            "working_directory": tree.display().to_string() } }),
+    );
+    edited("main", &handoff, "# Handoff\n\nLast session: now (test)\n");
+    assert_eq!(lab.bin(&tree, &["stream", "land"]).status, 0);
+    sent(
+        "main",
+        "beforeSubmitPrompt",
+        json!({ "prompt": "fold it in" }),
+    );
+    let asked = stop("completed");
+    let owed = asked["followup_message"].as_str().unwrap();
+    assert!(owed.contains(&native(&repo, HANDOFF)), "{owed}");
+    assert!(owed.contains("- Bash Land stream search"), "{owed}");
+
+    // the trace has what Cursor sent and what heeded made of it, less
+    // the user's address
+    let trace = read(&lab.home.join("trace.jsonl"));
+    let first: serde_json::Value = serde_json::from_str(trace.lines().next().unwrap()).unwrap();
+    assert_eq!(first["input"]["hook_event_name"], json!("sessionStart"));
+    assert_eq!(first["event"]["name"], json!("start"));
+    assert!(
+        first["stdout"]
+            .as_str()
+            .unwrap()
+            .contains("additional_context")
+    );
+    assert!(!trace.contains("someone@example.com"));
+    assert!(trace.contains("\"name\":\"pause\""));
+}
+
 // the commit and push guard
 
 // assembled here so that this file never holds a line that looks secret
@@ -1455,7 +1598,7 @@ fn a_session_moves_into_a_stream_it_started_and_back_when_it_lands() {
     assert_eq!(lab.bin(&repo, &["init"]).status, 0);
     let session = lab.session(&repo, "mover");
     session.start();
-    let tree = repo.join(".claude").join("worktrees").join("search");
+    let tree = repo.join(".worktrees").join("search");
     let handoff = std::path::PathBuf::from(native(&repo, ".heeded/streams/search/handoff.md"));
     let at = |cwd: &std::path::Path, event: &str, extra: serde_json::Value| {
         let mut input = json!({ "cwd": cwd.display().to_string() });
@@ -1521,7 +1664,7 @@ fn a_session_moves_into_a_stream_it_started_and_back_when_it_lands() {
         moves(&journal(&repo.join(".heeded/streams/search/journal.jsonl"))),
         vec![
             pair("Write", "search.txt"),
-            pair("Write", "../../../.heeded/streams/search/handoff.md")
+            pair("Write", "../../.heeded/streams/search/handoff.md")
         ]
     );
 

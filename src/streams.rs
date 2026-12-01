@@ -585,8 +585,8 @@ pub fn take_pass(tree: &Path, kind: &str) -> Option<Option<Snapshot>> {
 
 // git stops seeing the folder heeded keeps worktrees in, in this clone:
 // left visible, a plain `git add -A` stages each one as a repo in a repo
-fn hide_worktrees(main: &Path) {
-    let inside = format!("{WORKTREES}/x");
+fn hide_worktrees(main: &Path, folder: &str) {
+    let inside = format!("{folder}/x");
     if git(main, &["check-ignore", "-q", &inside]).is_some() {
         return;
     }
@@ -602,19 +602,30 @@ fn hide_worktrees(main: &Path) {
         .append(true)
         .open(file);
     if let Ok(mut out) = opened {
-        let _ = writeln!(out, "/{WORKTREES}/");
+        let _ = writeln!(out, "/{folder}/");
     }
 }
 
-/// Where Claude Code keeps its own worktrees, and so where a session it
-/// runs can be moved to.
-const WORKTREES: &str = ".claude/worktrees";
+/// The folder under the main checkout that streams' worktrees are made
+/// in: the owner's `streams.worktrees`, else the one Claude Code keeps its
+/// own in when it is Claude Code running the command, else one no harness
+/// owns. Inside the repo either way, so that a session whose harness
+/// confines it to the project can work there.
+pub fn worktrees_folder(said: &str, claude: bool) -> String {
+    let said = said.trim().trim_matches(['/', '\\']);
 
-/// Makes a stream ready to work in: a worktree on `branch` under the main
-/// checkout, made from where the main checkout stands, or the one the
-/// branch already has. Its handoff is written if it has none, and a pass
+    match (said.is_empty(), claude) {
+        (false, _) => said.replace('\\', "/"),
+        (true, true) => ".claude/worktrees".to_string(),
+        (true, false) => ".worktrees".to_string(),
+    }
+}
+
+/// Makes a stream ready to work in: a worktree on `branch` in `folder`
+/// under the main checkout, made from where the main checkout stands, or
+/// the one the branch already has. Its handoff is written if it has none, and a pass
 /// is left so that the session that asked can move into it. The worktree.
-pub fn start(main: &Path, branch: &str) -> Result<PathBuf, String> {
+pub fn start(main: &Path, branch: &str, folder: &str) -> Result<PathBuf, String> {
     let named = git(main, &["check-ref-format", "--branch", branch]).is_some();
     if !named || branch.starts_with('-') {
         return Err(format!("\"{branch}\" is not a name a branch can have."));
@@ -631,11 +642,17 @@ pub fn start(main: &Path, branch: &str) -> Result<PathBuf, String> {
     let tree = match trees.iter().find(on) {
         Some(tree) => tree.root.clone(),
         None => {
-            let folder = main.join(WORKTREES).join(slug(branch));
-            if folder.exists() {
-                return Err(format!("{} is in the way.", folder.display()));
+            let inside = Path::new(folder);
+            if inside.is_absolute() || folder.split('/').any(|part| part == "..") {
+                return Err(format!(
+                    "streams.worktrees must be a folder inside the repo, not \"{folder}\"."
+                ));
             }
-            let at = folder.display().to_string();
+            let made_in = main.join(inside).join(slug(branch));
+            if made_in.exists() {
+                return Err(format!("{} is in the way.", made_in.display()));
+            }
+            let at = made_in.display().to_string();
             let has = git(
                 main,
                 &[
@@ -656,9 +673,9 @@ pub fn start(main: &Path, branch: &str) -> Result<PathBuf, String> {
                     "git would not make a worktree for {branch} at {at}."
                 ));
             }
-            hide_worktrees(main);
+            hide_worktrees(main, folder);
 
-            root_and_main(&folder).0
+            root_and_main(&made_in).0
         }
     };
 

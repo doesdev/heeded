@@ -235,12 +235,13 @@ impl Turn<'_> {
         self.settle(state, mv)
     }
 
-    fn stop(&self) -> Outcome {
+    // what the turn's end finds changed is settled; nothing is asked
+    fn end(&self) -> State {
         let state = self.load();
         // every call that began has ended, so with another session at
         // work here what changed since the last one is not this session's
         let done = self.calls.clear();
-        let state = if self.others.is_empty() {
+        let state: State = if self.others.is_empty() {
             self.settle(state, plain(UNTRACKED))
         } else if done {
             self.adopt(state)
@@ -251,6 +252,12 @@ impl Turn<'_> {
             state.last.handoff = self.now.handoff.clone();
             self.settle(state, plain(UNTRACKED))
         };
+
+        state
+    }
+
+    fn stop(&self) -> Outcome {
+        let state = self.end();
         let (block, why) = decide(&state, &self.now, live(&state.agents, now_ms() as f64));
 
         if !block {
@@ -337,11 +344,13 @@ fn passing(saved: &State, event: &Event) -> Option<(Option<String>, Move)> {
     if event.agent.is_some() {
         return None;
     }
-    let cwd = clean(Path::new(event.cwd.as_deref()?));
-    let (top, linked) = checkout_top(&cwd)?;
+    let at = event
+        .cwd
+        .as_deref()
+        .and_then(|cwd| checkout_top(&clean(Path::new(cwd))));
 
-    match &saved.checkout {
-        None if linked => {
+    match (&saved.checkout, at) {
+        (None, Some((top, true))) => {
             let was = streams::take_pass(&top, streams::ENTER)?;
             let tree = root_and_main(&top).0;
             Some((
@@ -349,9 +358,11 @@ fn passing(saved: &State, event: &Event) -> Option<(Option<String>, Move)> {
                 Move::In(was.map(Box::new)),
             ))
         }
-        // only a session the harness keeps in the main checkout can go
-        // back to it: one started in the worktree has nowhere to follow
-        Some(tree) if !linked => {
+        // back in the main checkout, or under a harness that does not say
+        // where a session is (Cursor): the pass alone says it has landed.
+        // Only a session the harness keeps in the main checkout can go
+        // back to it: one started in the worktree has nowhere to follow.
+        (Some(tree), None | Some((_, false))) => {
             let home = checkout_top(Path::new(&event.dir)).is_some_and(|(_, linked)| !linked);
             let name = saved.last.stream.clone().unwrap_or_default();
 
@@ -487,12 +498,19 @@ pub fn handle(store: &Store, home: &Path, event: &Event) -> Result<Outcome, Stri
         Some("agent-start") => turn.agent(agent, true),
         Some("agent-stop") => turn.agent(agent, false),
         Some("stop") => turn.stop(),
+        // a turn cut short or failed: what it owes stays owed, and is
+        // asked for when a turn next ends of its own accord
+        Some("pause") => {
+            turn.end();
+            Outcome::default()
+        }
         _ => Outcome::default(),
     };
 
     // in a turn from its prompt until a stop that is let through
     if turn.now.notes.is_some() {
-        let resting = name == Some("start") || (name == Some("stop") && outcome.refusal.is_none());
+        let let_go = name == Some("stop") && outcome.refusal.is_none();
+        let resting = let_go || matches!(name, Some("start" | "pause"));
         presence.mark(&turn.id, now_ms(), resting);
     }
 

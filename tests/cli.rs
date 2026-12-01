@@ -507,10 +507,7 @@ fn stream_start_makes_a_worktree_ready_and_land_brings_it_back() {
     let lab = Lab::new("stream-cmd");
     let repo = lab.repo(false);
     assert_eq!(lab.bin(&repo, &["init"]).status, 0);
-    let tree = repo
-        .join(".claude")
-        .join("worktrees")
-        .join("feature-search");
+    let tree = repo.join(".worktrees").join("feature-search");
     let handoff = PathBuf::from(native(&repo, ".heeded/streams/feature-search/handoff.md"));
     let commit = |at: &Path, message: &str| {
         git(at, &["add", "-A"]);
@@ -565,6 +562,42 @@ fn stream_start_makes_a_worktree_ready_and_land_brings_it_back() {
             .stderr
             .contains("heeded stream start <branch>")
     );
+
+    // the folder is Claude Code's own when Claude Code runs the command,
+    // and the owner's when they have named one
+    let claudes = lab.bin_as_claude(&repo, &["stream", "start", "by-claude"]);
+    let there = repo.join(".claude").join("worktrees").join("by-claude");
+    assert!(
+        claudes
+            .stdout
+            .starts_with(&format!("Worktree: {}\n", there.display()))
+    );
+    let plain = read(&repo.join(MARKER));
+    write(
+        &repo,
+        MARKER,
+        &json!({ "notes": NOTES, "streams": { "worktrees": "trees/" } }).to_string(),
+    );
+    let named = lab.bin_as_claude(&repo, &["stream", "start", "by-name"]);
+    let there = repo.join("trees").join("by-name");
+    assert!(
+        named
+            .stdout
+            .starts_with(&format!("Worktree: {}\n", there.display()))
+    );
+    write(
+        &repo,
+        MARKER,
+        &json!({ "notes": NOTES, "streams": { "worktrees": "../out" } }).to_string(),
+    );
+    assert!(
+        lab.bin(&repo, &["stream", "start", "outside"])
+            .stderr
+            .contains("must be a folder inside the repo")
+    );
+    write(&repo, MARKER, &plain);
+    git(&repo, &["add", "-A"]);
+    assert!(status(&repo).is_empty());
 
     // landing waits for the work to be committed and handed off
     let side = lab.session(&repo, "side");
@@ -641,7 +674,9 @@ fn stream_start_makes_a_worktree_ready_and_land_brings_it_back() {
     let dropped = lab.bin(&repo, &["streams", "--drop", "feature-search"]);
     assert_eq!(dropped.status, 0, "{}", dropped.stderr);
     assert!(!exists(&tree));
-    assert!(lab.bin(&repo, &["streams"]).stdout.contains("No streams."));
+    let board = lab.bin(&repo, &["streams"]).stdout;
+    assert!(!board.contains("- feature-search:"));
+    assert!(board.contains("- by-claude:") && board.contains("- by-name:"));
 }
 
 #[test]
@@ -816,6 +851,8 @@ fn config_writes_the_user_config_once_and_shows_what_is_in_effect() {
             "permission": { "commit": "ask", "push": "ask" },
             "identity": { "name": global("user.name"), "email": global("user.email"), "attribution": "any" },
             "checks": { "oracle": "npm run check", "changelog": false, "quiet": [] },
+            "streams": { "worktrees": "" },
+            "debug": { "trace": "" },
             "directives": {}
         })
     );

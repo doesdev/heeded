@@ -3,5 +3,6 @@
   "version": "0.18.1",
   "description": "Workflow guardrails that get installed instead of remembered",
   "author": { "name": "Andrew Carpenter" },
+  "skills": "./skills/",
   "hooks": "./hooks/cursor-hooks.json"
 }

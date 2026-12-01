@@ -2,7 +2,7 @@
 
 > Good habits, installed rather than remembered
 
-A Claude Code plugin, with a draft for Cursor, that enforces a
+A Claude Code plugin, and a Cursor one not yet proven there, that enforces a
 small workflow contract in any repo that opts in. One Rust binary
 is both the CLI and the hook. So far: `heeded init` stamps a repo with a
 notes folder, a hook logs every move that changes the repo to a
@@ -266,12 +266,55 @@ Step 5 is the same thing by hand.
 - **A fresh clone has no hidden or private notes.** A session in
   one, such as a cloud session, is not gated: it is one task, and
   its branch is its record.
-- **Under Cursor** a session is a stream only when the worktree
-  is its workspace root. That has never been run.
+- **Under Cursor** nothing says where a session is working, so
+  it becomes a stream's at its first edit of a file in the
+  worktree, and stops being one at its next move after landing.
+  See Cursor, below.
 
 `heeded decision "<title>"` starts a decision record with the
 next number past every branch and worktree, so two streams never
 take the same one.
+
+## Cursor
+
+The same binary answers Cursor's hooks. The Cursor plugin is in
+this repo beside the Claude Code one: link the checkout into
+Cursor's folder for local plugins and reload the window.
+
+```sh
+ln -s /path/to/heeded ~/.cursor/plugins/local/heeded
+```
+
+heeded has never been run inside Cursor by its author. The
+adapter was written from Cursor's docs, then corrected against
+open-source plugins that have been: payloads the Entire CLI
+captured from real sessions, the claude-mem adapter, and Cursor's
+own published plugins. Decision 0038 says which claim rests on
+which. What differs from Claude Code:
+
+- A turn you cut short, or one that failed, is not answered with
+  a demand for the handoff. Cursor would start the agent again.
+  The handoff is asked for when a turn next ends by itself.
+- Under `cursor-agent -p` neither the prompt nor the stop hook
+  fires, so there is no gate there.
+- Cursor has no tool an agent can call to move into a worktree.
+  `/heeded:stream` makes the worktree in `.worktrees/`, inside
+  the workspace, and the agent works in it by path.
+- Only shell commands are checked before they run. An edit of
+  `.heeded.json` is not stopped for your OK.
+
+To see what Cursor really sends, name a file in your own config:
+
+```json
+{ "debug": { "trace": "trace.jsonl" } }
+```
+
+Every hook input is then appended to `~/.heeded/trace.jsonl` as
+Cursor sent it, with what heeded made of it and answered. The
+file holds your commands and prompts, less your address: keep it
+to yourself, and switch it off when you have what you need. A few
+minutes of it is what turns the adapter from read-about to
+checked.
 
 ## Settings
 
@@ -285,6 +328,8 @@ shows what is in effect in the repo you are in.
   "permission": { "commit": "ask", "push": "ask" },
   "identity": { "name": "", "email": "", "attribution": "any" },
   "checks": { "oracle": "npm run check", "changelog": false, "quiet": [] },
+  "streams": { "worktrees": "" },
+  "debug": { "trace": "" },
   "directives": {}
 }
 ```
@@ -302,6 +347,13 @@ works; `heeded init` only stamps a `package.json` for it while it is
 `CHANGELOG.md` is refused once with a reminder, and goes through
 when the same command is run again. `checks.quiet` lists paths that
 never need a changelog line, such as test folders.
+
+`streams.worktrees` is the folder, inside the repo, that
+`heeded stream start` makes worktrees in. Left empty it is
+`.claude/worktrees` when Claude Code runs the command, which is
+where Claude Code keeps its own, and `.worktrees` otherwise.
+`debug.trace` is read from your own config only, and is described
+under Cursor.
 
 `directives` are your own standing directions to a session, shown
 to it at the start in every stamped repo. Name them as you like.

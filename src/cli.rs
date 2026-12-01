@@ -15,7 +15,9 @@ use crate::paths::{resolve, within};
 use crate::rework::{CLASSES, OUTCOMES, check_rework};
 use crate::scaffold::{described, scaffold};
 use crate::session::{listed_values, stream_note};
-use crate::settings::{defaults, directives_of, oracle_of, read_json, settings_for, user_settings};
+use crate::settings::{
+    defaults, directives_of, get_str, oracle_of, read_json, settings_for, user_settings,
+};
 use crate::snapshot::{Snapshot, snapshot};
 use crate::streams;
 use crate::update::update;
@@ -88,9 +90,11 @@ heeded stream land [name]
 
   The two ends of a stream's life, for a session to run.
 
-  start makes a worktree on <branch> under the main checkout
-  (.claude/worktrees/, hidden from this clone's git), from where the
-  main checkout stands, or finds the one the branch has. It writes the
+  start makes a worktree on <branch> under the main checkout, from
+  where the main checkout stands, or finds the one the branch has. The
+  folder is streams.worktrees if you set it, .claude/worktrees when
+  Claude Code runs the command, and .worktrees otherwise; heeded hides
+  it from this clone's git. It writes the
   stream's blank handoff and says what a session in it is told. A
   session that then moves into the worktree is that stream's from its
   next move, whatever checkout it started in.
@@ -310,7 +314,13 @@ fn stream(root: &Path, args: &Args) -> Result<(), String> {
 
     match (word(1), word(2)) {
         (Some("start"), Some(branch)) => {
-            let tree = streams::start(&main, branch)?;
+            let held = stamped(root)?
+                .stamp
+                .map_or_else(|| main.clone(), PathBuf::from);
+            let said = settings_for(&held, &home_dir());
+            let claude = std::env::var_os("CLAUDECODE").is_some_and(|set| !set.is_empty());
+            let folder = streams::worktrees_folder(get_str(&said, "streams", "worktrees"), claude);
+            let tree = streams::start(&main, branch, &folder)?;
             let now = stamped(&tree)?;
             let stamp = now.stamp.as_deref().unwrap_or(&now.root);
             let settings = settings_for(Path::new(stamp), &home_dir());
@@ -322,9 +332,11 @@ fn stream(root: &Path, args: &Args) -> Result<(), String> {
             println!("Worktree: {}", tree.display());
             println!("{}", stream_note(&now, fresh, oracle_of(&settings)));
             println!(
-                "Next: move this session into the worktree, with the EnterWorktree tool and \
-that path, or `cd` into it. From its next move there it is this stream's session, and it \
-is that handoff it cannot stop without. Then start on the task."
+                "Next: move this session into the worktree. With an EnterWorktree tool, give \
+it that path. With none, work there directly: run each command with that folder as its \
+working directory, and read and edit files by their paths inside it. From its next move \
+there this is the stream's session, and it is that handoff it cannot stop without. Then \
+start on the task."
             );
             Ok(())
         }
@@ -332,7 +344,8 @@ is that handoff it cannot stop without. Then start on the task."
             let done = streams::land(&main, root, name)?;
             let leave = if done.inside {
                 format!(
-                    "\n- Leave the worktree: the ExitWorktree tool with action \"keep\", or `cd {}`.",
+                    "\n- Leave the worktree: the ExitWorktree tool with action \"keep\" if you \
+have it; if not, do what follows from {}.",
                     main.display()
                 )
             } else {
