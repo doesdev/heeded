@@ -2,6 +2,26 @@
 
 ## [Unreleased]
 
+### Added
+
+- `/heeded:stream <branch>` starts a line of work from a session in
+  the main checkout: it makes the worktree, moves the session into it
+  and gets on with the task there, as that stream's session.
+- `/heeded:land` finishes one: it runs the oracle, commits, lands the
+  branch on the main checkout's, carries what was left open into the
+  project's handoff and clears the stream away. It only runs when you
+  type it.
+- `heeded stream start <branch>` and `heeded stream land [name]` are
+  the commands under those. Landing only fast-forwards, so a stream
+  that has fallen behind merges the main branch in from its own
+  worktree first, and it goes by `permission.commit`.
+
+### Changed
+
+- `heeded streams --drop` now removes the stream's worktree and branch
+  as well as its folder, where git agrees they hold nothing the main
+  checkout lacks.
+
 ## [0.18.1] - 2026-12-01
 
 ### Added

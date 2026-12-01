@@ -368,11 +368,15 @@ install --path` in a checkout). If the command is missing, stop and tell the own
         let settings = settings_for(&repo, self.home);
         let what = |act: &str| match act {
             "commit" => "a commit",
+            "land" => "merging a stream into the main checkout",
             "push" => "something that leaves the machine",
             _ => "changing heeded settings",
         };
+        // landing puts commits on the main checkout's branch, so it goes
+        // by the say on commits; there is no message or index to check
         let given = |act: &str| match act {
             "settings" => "ask",
+            "land" => settings["permission"]["commit"].as_str().unwrap_or("ask"),
             _ => settings["permission"][act].as_str().unwrap_or("ask"),
         };
         let barred: Vec<&str> = own

@@ -780,6 +780,42 @@ fn the_guard_refuses_what_the_owner_forbids() {
 }
 
 #[test]
+fn landing_a_stream_goes_by_the_say_on_commits() {
+    let lab = Lab::new("guard-land");
+    let session = lab.started(true);
+    let land = |session: &Session| {
+        decision(&session.hook(
+            "PreToolUse",
+            json!({ "tool_name": "Bash", "tool_input": { "command": "heeded stream land" } }),
+        ))
+    };
+    let set = |commit: &str| {
+        write(
+            &session.repo,
+            MARKER,
+            &json!({ "notes": NOTES, "permission": { "commit": commit } }).to_string(),
+        );
+    };
+
+    let asked = land(&session);
+    assert_eq!(asked.0.as_deref(), Some("ask"));
+    assert!(asked.1.contains("merging a stream into the main checkout"));
+
+    set("allow");
+    assert_eq!(land(&session), (None, String::new()));
+    set("forbidden");
+    assert_eq!(land(&session).0.as_deref(), Some("deny"));
+
+    // starting one changes nothing that cannot be thrown away
+    set("ask");
+    let start = decision(&session.hook(
+        "PreToolUse",
+        json!({ "tool_name": "Bash", "tool_input": { "command": "heeded stream start x" } }),
+    ));
+    assert_eq!(start, (None, String::new()));
+}
+
+#[test]
 fn the_guard_refuses_to_fetch_a_package_that_shares_heededs_name() {
     let lab = Lab::new("namesake");
     let session = lab.started(true);
@@ -1410,6 +1446,114 @@ fn a_session_is_told_of_the_other_streams_and_the_files_they_share() {
         .stdout;
     assert!(told.contains("- the main checkout: README.md"));
     assert!(!told.contains("lib/main.js"));
+}
+
+#[test]
+fn a_session_moves_into_a_stream_it_started_and_back_when_it_lands() {
+    let lab = Lab::new("pass");
+    let repo = lab.repo(false);
+    assert_eq!(lab.bin(&repo, &["init"]).status, 0);
+    let session = lab.session(&repo, "mover");
+    session.start();
+    let tree = repo.join(".claude").join("worktrees").join("search");
+    let handoff = std::path::PathBuf::from(native(&repo, ".heeded/streams/search/handoff.md"));
+    let at = |cwd: &std::path::Path, event: &str, extra: serde_json::Value| {
+        let mut input = json!({ "cwd": cwd.display().to_string() });
+        input
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        session.hook(event, input)
+    };
+    let wrote = |cwd: &std::path::Path, file: &std::path::Path, text: &str| {
+        std::fs::write(file, text).unwrap();
+        at(
+            cwd,
+            "PostToolUse",
+            json!({ "tool_name": "Write", "tool_input": { "file_path": file.display().to_string() } }),
+        )
+    };
+    let ran = |cwd: &std::path::Path, said: &str| {
+        at(
+            cwd,
+            "PostToolUse",
+            json!({ "tool_name": "Bash", "tool_input": { "description": said } }),
+        )
+    };
+
+    // without a pass, a session that wanders into a worktree is still the
+    // main checkout's, as a subagent's work there would be
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "other",
+            ".claude/worktrees/other",
+        ],
+    );
+    let other = repo.join(".claude").join("worktrees").join("other");
+    wrote(&other, &other.join("o.txt"), "o\n");
+    let refused = session.stop();
+    assert_eq!(refused.status, 2);
+    assert!(refused.stderr.contains(&native(&repo, HANDOFF)));
+    session.edit(HANDOFF, "# Handoff\n\nLooked at other.\n");
+    assert_eq!(session.stop().status, 0);
+
+    // `heeded stream start` leaves the pass; the next move there takes it
+    session.bash("Start the stream", || {
+        assert_eq!(lab.bin(&repo, &["stream", "start", "search"]).status, 0);
+    });
+    wrote(&tree, &tree.join("search.txt"), "search\n");
+    let refused = at(&tree, "Stop", json!({}));
+    assert_eq!(refused.status, 2);
+    assert!(refused.stderr.contains(&handoff.display().to_string()));
+    assert!(refused.stderr.contains("- Write search.txt"));
+    assert!(!refused.stderr.contains("worktrees"));
+
+    // a pass is used once: another session there is not carried along,
+    // and starts as that stream's by being first seen in it
+    wrote(&tree, &handoff, "# Handoff\n\nLast session: now (test)\n");
+    assert_eq!(at(&tree, "Stop", json!({})).status, 0);
+    assert_eq!(
+        moves(&journal(&repo.join(".heeded/streams/search/journal.jsonl"))),
+        vec![
+            pair("Write", "search.txt"),
+            pair("Write", "../../../.heeded/streams/search/handoff.md")
+        ]
+    );
+
+    // land, go back, and the project's handoff is owed for the landing
+    git(&tree, &["add", "-A"]);
+    git(&tree, &["commit", "-q", "-m", "Add search"]);
+    ran(&tree, "Commit it");
+    wrote(&tree, &handoff, "# Handoff\n\nLast session: later (test)\n");
+    let landed = lab.bin(&tree, &["stream", "land"]);
+    assert_eq!(landed.status, 0, "{}", landed.stderr);
+    ran(&tree, "Land it");
+    assert_eq!(at(&tree, "Stop", json!({})).status, 0);
+
+    ran(&repo, "Back in the main checkout");
+    let refused = session.stop();
+    assert_eq!(refused.status, 2);
+    assert!(refused.stderr.contains(&native(&repo, HANDOFF)));
+    assert!(refused.stderr.contains("- Bash Land stream search"));
+    let told = lab.bin(&repo, &["moves"]).stdout;
+    assert!(told.contains("- Bash Land stream search"));
+    assert!(told.contains("Streams done with, to fold into this handoff:\n- `search`"));
+    session.edit(HANDOFF, "# Handoff\n\nLanded search.\n");
+    assert_eq!(session.stop().status, 0);
+
+    // a session started in the worktree itself is not moved by the pass
+    let stay = lab.session(&other, "stays");
+    stay.start();
+    assert_eq!(lab.bin(&other, &["stream", "land"]).status, 1);
+    stay.edit("stay.txt", "stay\n");
+    let refused = stay.stop();
+    assert_eq!(refused.status, 2);
+    assert!(refused.stderr.contains("streams"));
 }
 
 // shared checkouts

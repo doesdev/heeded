@@ -37,6 +37,7 @@ static GH: LazyLock<Regex> =
     LazyLock::new(|| re(r"\bgh\s+(release\s+(create|upload|edit|delete)|pr\s+(create|merge))\b"));
 static CONFIG: LazyLock<Regex> = LazyLock::new(|| re(r#"\bheeded(?:\.js)?["']?\s+config\b"#));
 static SHOW: LazyLock<Regex> = LazyLock::new(|| re(r"--show\b"));
+static LAND: LazyLock<Regex> = LazyLock::new(|| re(r#"\bheeded(?:\.exe)?["']?\s+stream\s+land\b"#));
 static ADDS: LazyLock<Regex> = LazyLock::new(|| {
     re(&format!(
         r"{}|{}[^|;&\n]*?\s(-[a-zA-Z]*a[a-zA-Z]*|--all)\b",
@@ -178,8 +179,9 @@ fn spoken(command: &str) -> String {
 pub fn classify(command: &str) -> Vec<&'static str> {
     let command = spoken(command);
     let command = command.as_str();
-    let acts: [(&str, bool); 6] = [
+    let acts: [(&str, bool); 7] = [
         ("commit", COMMIT.is_match(command)),
+        ("land", LAND.is_match(command)),
         ("push", PUSH.is_match(command)),
         ("push", tags_write(command)),
         ("push", PUBLISH.is_match(command)),
@@ -452,6 +454,9 @@ mod tests {
     fn classify_spots_commits_and_anything_that_leaves_the_machine() {
         let cases: &[(&str, &[&str])] = &[
             ("git commit -m \"x\"", &["commit"]),
+            ("heeded stream land", &["land"]),
+            ("cd wt && heeded stream land search", &["land"]),
+            ("heeded stream start search", &[]),
             ("git -C sub commit --amend", &["commit"]),
             (
                 "git add -A && git commit -m x && git push",

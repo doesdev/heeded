@@ -58,6 +58,8 @@ heeded init --notes private/notes   # with the notes somewhere else
 heeded init --tracked               # with the notes committed to the repo
 heeded moves [dir]                  # what changed since the last handoff
 heeded streams [dir]                # the lines of work under way
+heeded stream start <branch>        # a worktree made ready for a stream
+heeded stream land [name]           # a finished stream into the main branch
 heeded decision "<title>"           # start the next decision record
 heeded retro --task ... --outcome ... --class ...   # log how a task went
 heeded config                       # step through your settings
@@ -65,7 +67,9 @@ heeded help [command]
 ```
 
 In a session the same things are `/heeded:init`,
-`/heeded:handoff` and `/heeded:retro`.
+`/heeded:handoff` and `/heeded:retro`, and `/heeded:stream` and
+`/heeded:land` start and finish a line of work in its own
+worktree.
 
 ## What a stamped repo has
 
@@ -129,10 +133,51 @@ whatever branch it is on.
 Streams came in 0.18.0. They are tested against real worktrees
 with hook events played back, and have had little real use yet.
 
-### A stream from start to finish
+### From a session: two skills
+
+In a session in the main checkout, with the task in mind:
+
+```
+/heeded:stream search
+```
+
+The session runs `heeded stream start search`, which makes a
+worktree on a new branch `search` from where the main checkout
+stands, under `.claude/worktrees/`, and hides that folder from
+this clone's git. The session then moves into the worktree and is
+that stream's from its next move: it reads the project's handoff,
+works there, and cannot stop without the stream's own handoff. The
+main checkout is left as it was, free for another session.
+
+When the work is done, in that session or a later one in the
+worktree:
+
+```
+/heeded:land
+```
+
+It runs the oracle, commits, writes the stream's handoff, and
+runs `heeded stream land`, which fast-forwards the main checkout's
+branch to the stream's. If the main branch has moved on it merges
+that into the worktree first, where a conflict can be settled by
+the session that knows the work. Then it goes back to the main
+checkout, carries what the stream left open into the project's
+handoff, and drops the stream: worktree, branch and folder.
+
+`/heeded:land` only runs when you type it. Landing is where a
+stream's work reaches the main branch, so it is yours to call,
+and `heeded stream land` goes by `permission.commit` as a commit
+would.
+
+A session started in the worktree itself, and not moved there by
+`/heeded:stream`, can land but cannot follow the work back. It
+stops after landing, and the next session in the main checkout is
+asked to finish.
+
+### By hand, from start to finish
 
 ```sh
-# 1. a worktree beside the repo, on a new branch
+# 1. a worktree on a new branch, here beside the repo
 git worktree add ../myrepo-search -b search
 
 # 2. start a session there and work as usual
@@ -147,10 +192,6 @@ cd ../myrepo && git merge search
 # 5. take in what it left open, then drop it
 heeded moves
 heeded streams --drop search
-
-# 6. clear away the worktree and the branch
-git worktree remove ../myrepo-search
-git branch -d search
 ```
 
 Starting takes no setup. The first session in the worktree is
@@ -172,17 +213,23 @@ Once a stream's branch is merged into the main checkout's, a
 session in the main checkout is told the stream is done with, at
 its start and by `heeded moves`. Both name the stream's handoff.
 What it leaves open is carried into the project's handoff, and
-`heeded streams --drop` then removes the stream's folder. A
-session does this itself when it writes the handoff. Step 5 is
-the same thing by hand.
+`heeded streams --drop` then removes the stream: its worktree and
+its branch, where git agrees they hold nothing more, and its
+folder. A session does this itself when it writes the handoff.
+Step 5 is the same thing by hand.
 
 ### Things to know
 
 - **Put worktrees beside the repo, or ignore their folder.** A
   worktree inside the repo is staged as an embedded repository by
-  a plain `git add -A` in the main checkout. Claude Code's
-  `--worktree` keeps them in `.claude/worktrees/`: add that to
-  `.gitignore` or `.git/info/exclude`.
+  a plain `git add -A` in the main checkout. `heeded stream start`
+  hides `.claude/worktrees/` for you. Claude Code's `--worktree`
+  uses the same folder and does not: add it to `.gitignore` or
+  `.git/info/exclude`.
+- **A session only changes checkout on purpose.** One that `cd`s
+  into a worktree is still the checkout's it started in, and owes
+  its work there to that handoff. `heeded stream start` and
+  `heeded stream land` are what let it move, once each.
 - **Where a stream's folder is.** Hidden or private notes exist
   only in the main checkout, so `streams/<name>/` is there, and
   every worktree on the machine finds it. Notes committed with

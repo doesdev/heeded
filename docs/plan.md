@@ -1,6 +1,6 @@
 # Plan: heeded as a portable workflow plugin
 
-Last updated: 2026-12-01T15:17Z
+Last updated: 2026-12-01T15:32Z
 
 ## Why this repo, why now
 
@@ -206,6 +206,10 @@ One record each in `docs/decisions/`:
 36. 0036: a marker says what heeded is and that it is never
     installed from a registry; the guard refuses a fetch of the
     npm package that shares its name.
+37. 0037: `heeded stream start` and `land`, and the skills
+    `/heeded:stream` and `/heeded:land`; a session moves into a
+    stream and back on a pass; `--drop` clears the worktree
+    and branch too.
 
 ## Constraints added on 2026-10-09
 
@@ -320,6 +324,10 @@ machine before trusting it:
   and is refused at stop against its own handoff
 - two sessions in the main checkout: the reader is not refused,
   and each writer still is
+- `/heeded:stream` from a session in the main checkout:
+  `EnterWorktree` accepts the folder, the session is refused at
+  stop against the stream's handoff, and `/heeded:land` brings
+  it back owing the project's (0037)
 
 Open, and Andrew's to settle: with hidden or private notes
 `plan.md` is one copy in the main checkout, and every stream

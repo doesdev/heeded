@@ -461,10 +461,27 @@ fn streams_lists_each_line_of_work_until_it_is_folded_in_and_dropped() {
             .contains("Streams done with")
     );
 
+    // not from the worktree it would take away
+    let inside = lab.bin(&side.tree, &["streams", "--drop", "side"]);
+    assert_eq!(inside.status, 1);
+    assert!(inside.stderr.contains("Leave it first"));
+    assert!(exists(&home));
+
+    // the worktree and the branch go too, now that git agrees they hold
+    // nothing the main checkout lacks
     let dropped = lab.bin(&repo, &["streams", "--drop", "side"]);
     assert_eq!(dropped.status, 0, "{}", dropped.stderr);
-    assert_eq!(dropped.stdout, format!("removed {}\n", home.display()));
+    assert_eq!(
+        dropped.stdout,
+        format!(
+            "removed {}\nremoved branch side\nremoved {}\n",
+            side.tree.display(),
+            home.display()
+        )
+    );
     assert!(!exists(&home));
+    assert!(!exists(&side.tree));
+    assert!(git_out(&repo, &["branch", "--list", "side"]).is_empty());
     let board = lab.bin(&repo, &["streams"]).stdout;
     assert!(!board.contains("- side:"));
     assert!(board.contains("- other: branch other"));
@@ -482,6 +499,148 @@ fn streams_lists_each_line_of_work_until_it_is_folded_in_and_dropped() {
     assert!(board.contains("- other: branch other, which is gone"));
     assert!(board.contains("  Done with: `other`: its branch is gone."));
     assert_eq!(lab.bin(&repo, &["streams", "--drop", "other"]).status, 0);
+    assert!(lab.bin(&repo, &["streams"]).stdout.contains("No streams."));
+}
+
+#[test]
+fn stream_start_makes_a_worktree_ready_and_land_brings_it_back() {
+    let lab = Lab::new("stream-cmd");
+    let repo = lab.repo(false);
+    assert_eq!(lab.bin(&repo, &["init"]).status, 0);
+    let tree = repo
+        .join(".claude")
+        .join("worktrees")
+        .join("feature-search");
+    let handoff = PathBuf::from(native(&repo, ".heeded/streams/feature-search/handoff.md"));
+    let commit = |at: &Path, message: &str| {
+        git(at, &["add", "-A"]);
+        git(at, &["commit", "-q", "-m", message]);
+    };
+
+    let started = lab.bin(&repo, &["stream", "start", "feature/search"]);
+    assert_eq!(started.status, 0, "{}", started.stderr);
+    assert!(
+        started
+            .stdout
+            .starts_with(&format!("Worktree: {}\n", tree.display()))
+    );
+    assert!(
+        started
+            .stdout
+            .contains("a stream of its own, `feature-search`, on branch feature/search")
+    );
+    assert!(started.stdout.contains(&format!(
+        "{} is a blank heeded just wrote",
+        handoff.display()
+    )));
+    assert!(started.stdout.contains("EnterWorktree"));
+    assert!(exists(&tree.join("README.md")));
+    assert!(exists(&handoff));
+    // hidden from git, so a plain add in the main checkout leaves it be
+    git(&repo, &["add", "-A"]);
+    assert!(status(&repo).is_empty());
+
+    // asked for again, it is found, not made twice; and never the main
+    // checkout's own branch, or a name no branch can have
+    let again = lab.bin(&repo, &["stream", "start", "feature/search"]);
+    assert_eq!(again.status, 0, "{}", again.stderr);
+    assert!(
+        again
+            .stdout
+            .starts_with(&format!("Worktree: {}\n", tree.display()))
+    );
+    let own = git_out(&repo, &["branch", "--show-current"]);
+    assert!(
+        lab.bin(&repo, &["stream", "start", own.trim()])
+            .stderr
+            .contains("needs a branch of its own")
+    );
+    assert!(
+        lab.bin(&repo, &["stream", "start", "a..b"])
+            .stderr
+            .contains("not a name a branch can have")
+    );
+    assert!(
+        lab.bin(&repo, &["stream"])
+            .stderr
+            .contains("heeded stream start <branch>")
+    );
+
+    // landing waits for the work to be committed and handed off
+    let side = lab.session(&repo, "side");
+    let at = |event: &str, extra: serde_json::Value| {
+        let mut input = json!({ "cwd": tree.display().to_string() });
+        input
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        side.hook(event, input)
+    };
+    let edit = |file: &Path, text: &str| {
+        std::fs::write(file, text).unwrap();
+        at(
+            "PostToolUse",
+            json!({ "tool_name": "Write", "tool_input": { "file_path": file.display().to_string() } }),
+        )
+    };
+    at("SessionStart", json!({}));
+    edit(&tree.join("search.txt"), "search\n");
+    let loose = lab.bin(&tree, &["stream", "land"]);
+    assert_eq!(loose.status, 1);
+    assert!(loose.stderr.contains("not committed: search.txt"));
+    commit(&tree, "Add search");
+    at(
+        "PostToolUse",
+        json!({ "tool_name": "Bash", "tool_input": { "description": "Commit it" } }),
+    );
+    let owed = lab.bin(&tree, &["stream", "land"]);
+    assert_eq!(owed.status, 1);
+    assert!(
+        owed.stderr
+            .contains("2 moves since its handoff was written")
+    );
+    edit(&handoff, "# Handoff\n\nLast session: now (test)\n");
+
+    // and for the main branch to be something it already has
+    write(&repo, "main.txt", "main\n");
+    commit(&repo, "Main work");
+    let behind = lab.bin(&tree, &["stream", "land"]);
+    assert_eq!(behind.status, 1);
+    assert!(
+        behind
+            .stderr
+            .contains(&format!("`git merge {}`", own.trim()))
+    );
+    git(&tree, &["merge", "-q", "--no-edit", own.trim()]);
+
+    assert!(
+        lab.bin(&repo, &["stream", "land"])
+            .stderr
+            .contains("name one: heeded stream land <name>")
+    );
+    let landed = lab.bin(&tree, &["stream", "land"]);
+    assert_eq!(landed.status, 0, "{}", landed.stderr);
+    assert!(landed.stdout.starts_with(&format!(
+        "Landed: feature/search is in {} in {}.",
+        own.trim(),
+        repo.display()
+    )));
+    assert!(landed.stdout.contains("ExitWorktree"));
+    assert!(
+        landed
+            .stdout
+            .contains("heeded streams --drop feature-search")
+    );
+    assert!(exists(&repo.join("search.txt")));
+
+    // from the main checkout it is named, and landing twice is no error
+    let named = lab.bin(&repo, &["stream", "land", "feature/search"]);
+    assert_eq!(named.status, 0, "{}", named.stderr);
+    assert!(!named.stdout.contains("ExitWorktree"));
+
+    let dropped = lab.bin(&repo, &["streams", "--drop", "feature-search"]);
+    assert_eq!(dropped.status, 0, "{}", dropped.stderr);
+    assert!(!exists(&tree));
     assert!(lab.bin(&repo, &["streams"]).stdout.contains("No streams."));
 }
 
