@@ -1,6 +1,6 @@
 # Plan: heeded as a portable workflow plugin
 
-Last updated: 2026-12-01T14:38Z
+Last updated: 2026-12-01T15:17Z
 
 ## Why this repo, why now
 
@@ -320,6 +320,12 @@ machine before trusting it:
   and is refused at stop against its own handoff
 - two sessions in the main checkout: the reader is not refused,
   and each writer still is
+
+Open, and Andrew's to settle: with hidden or private notes
+`plan.md` is one copy in the main checkout, and every stream
+writes it. The later write wins. The README says so and nothing
+guards it. The candidates are a rule that only the main
+checkout writes the plan, or a plan per stream.
 
 ## Next session
 

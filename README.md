@@ -120,46 +120,107 @@ repo is set up this way.)
 
 ## Working in parallel
 
-One checkout holds one line of work. For a second, make a
-worktree and start a session in it:
+One checkout holds one line of work. To run a second beside it,
+give it a worktree. A session started there is a stream: it has a
+handoff and journal of its own, and is gated on those and not on
+the project's. The main checkout keeps the project's handoff,
+whatever branch it is on.
+
+Streams came in 0.18.0. They are tested against real worktrees
+with hook events played back, and have had little real use yet.
+
+### A stream from start to finish
 
 ```sh
+# 1. a worktree beside the repo, on a new branch
 git worktree add ../myrepo-search -b search
+
+# 2. start a session there and work as usual
+cd ../myrepo-search && claude
+
+# 3. from any checkout of the repo: what is under way
+heeded streams
+
+# 4. when it is done, merge it from the main checkout
+cd ../myrepo && git merge search
+
+# 5. take in what it left open, then drop it
+heeded moves
+heeded streams --drop search
+
+# 6. clear away the worktree and the branch
+git worktree remove ../myrepo-search
+git branch -d search
 ```
 
-Claude Code's `--worktree` does the same. That session is a
-stream, named for its branch. It has its own handoff and journal
-in `streams/search/`, is gated on those, and is told to read the
-project's handoff and never write it. The main checkout keeps the
-project's handoff, whatever branch it is on.
+Starting takes no setup. The first session in the worktree is
+told it is a stream, named for its branch (`feature/search` is
+`feature-search`). heeded writes it a blank handoff, and from its
+first change it cannot stop until that handoff is rewritten, like
+any session. It is told to read the project's handoff and never
+to write it.
 
-Where the stream's folder is depends on where the notes are.
-Hidden or private notes exist only in the main checkout, so the
-folder is there, and every worktree on the machine finds it. Notes
-committed with `--tracked` are on the stream's own branch, under a
-path nothing else writes, so they merge without a conflict.
+While streams run, `heeded streams` lists each one: its branch
+and folder, its handoff, the moves since that was written, the
+files it changed that the main checkout does not have, and the
+files changed in more than one place. Every session is told at
+its start which other streams there are and which files it has
+changed that they have too. `heeded moves` in a worktree is about
+that stream.
 
-```sh
-heeded streams                 # every stream, and what they share
-heeded streams --drop search   # once its branch is merged or gone
-```
+Once a stream's branch is merged into the main checkout's, a
+session in the main checkout is told the stream is done with, at
+its start and by `heeded moves`. Both name the stream's handoff.
+What it leaves open is carried into the project's handoff, and
+`heeded streams --drop` then removes the stream's folder. A
+session does this itself when it writes the handoff. Step 5 is
+the same thing by hand.
 
-`heeded streams` shows each stream's branch, folder and handoff,
-the moves since it was written, the files it changed that the main
-checkout does not have, and the files changed in more than one
-place. A session is told about the other streams when it starts.
-When a stream's branch is merged, the main checkout is asked to
-carry what its handoff left open into the project's, then drop it.
+### Things to know
 
-Two sessions in the same checkout are told apart as far as they
-can be: each owes a handoff only for what changed during its own
-tool calls, and one's handoff does not settle the other's work. The
-second is told to take a worktree, because neither can trust a
-check run over the other's half-done edit.
-
-A fresh clone has no hidden or private notes. A session in one,
-such as a cloud session, is not gated: it is one task, and its
-branch is its record.
+- **Put worktrees beside the repo, or ignore their folder.** A
+  worktree inside the repo is staged as an embedded repository by
+  a plain `git add -A` in the main checkout. Claude Code's
+  `--worktree` keeps them in `.claude/worktrees/`: add that to
+  `.gitignore` or `.git/info/exclude`.
+- **Where a stream's folder is.** Hidden or private notes exist
+  only in the main checkout, so `streams/<name>/` is there, and
+  every worktree on the machine finds it. Notes committed with
+  `--tracked` are on the stream's own branch, under a path nothing
+  else writes, so they merge without a conflict. After the merge
+  the folder is in the main checkout as committed files:
+  `--drop` deletes them, and that deletion is yours to commit.
+- **With hidden or private notes there is one plan.** `plan.md`
+  and `decisions/` are then a single copy in the main checkout,
+  and every stream reads and writes that copy. Nothing merges two
+  streams' edits to the plan: the later write wins. heeded does
+  not guard this yet.
+- **A squash merge is not seen as a merge.** The stream is done
+  with once its branch is deleted.
+- **A stream follows its branch.** Change branch in a worktree
+  and its sessions are on that branch's stream, with that
+  stream's handoff. What a session already owed, it still owes
+  there.
+- **A subagent's worktree is not a stream.** What a subagent
+  does there is its session's work, and is owed in that session's
+  handoff.
+- **Settings come from the marker in force.** A worktree with no
+  `.heeded.json` of its own is under the main checkout's, and
+  `heeded config --local` there edits that file. Commits and
+  pushes in a worktree are checked as the repo's.
+- **Each worktree builds for itself.** It has its own `target/`
+  or `node_modules`, so its first run of the oracle starts cold.
+- **Two sessions in one checkout are not a stream each.** They
+  are told apart as far as they can be: each owes a handoff only
+  for what changed during its own tool calls, and one's handoff
+  does not settle the other's work. The second is told to take a
+  worktree, because neither can trust a check run over the
+  other's half-done edit.
+- **A fresh clone has no hidden or private notes.** A session in
+  one, such as a cloud session, is not gated: it is one task, and
+  its branch is its record.
+- **Under Cursor** a session is a stream only when the worktree
+  is its workspace root. That has never been run.
 
 `heeded decision "<title>"` starts a decision record with the
 next number past every branch and worktree, so two streams never
