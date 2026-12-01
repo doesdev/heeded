@@ -1,6 +1,6 @@
 # Plan: heeded as a portable workflow plugin
 
-Last updated: 2026-12-01T13:37Z
+Last updated: 2026-12-01T14:38Z
 
 ## Why this repo, why now
 
@@ -203,6 +203,9 @@ One record each in `docs/decisions/`:
 35. 0035: a linked worktree is a stream with its own handoff;
     two sessions in one checkout no longer settle each other's
     work; `heeded streams` and `heeded decision`. Amends 0033.
+36. 0036: a marker says what heeded is and that it is never
+    installed from a registry; the guard refuses a fetch of the
+    npm package that shares its name.
 
 ## Constraints added on 2026-10-09
 

@@ -193,7 +193,27 @@ fn every_skill_runs_the_binary_by_name() {
         );
         assert!(skill.contains(command), "{name}");
         assert!(!skill.contains("node "), "{name}");
+        // a session that finds the command missing must not go and fetch
+        // the package that shares its name
+        let flat = skill.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            flat.contains("never install it from npm or any other package registry"),
+            "{name}"
+        );
     }
+}
+
+#[test]
+fn this_repo_and_its_readme_say_where_heeded_comes_from() {
+    let marker = json(".heeded.json");
+    let readme = read(Path::new("README.md"))
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    assert_eq!(marker["about"], Value::from(heeded::consts::ABOUT));
+    assert!(heeded::consts::ABOUT.contains(heeded::consts::REPO));
+    assert!(readme.contains("heeded is not on npm"));
 }
 
 #[test]

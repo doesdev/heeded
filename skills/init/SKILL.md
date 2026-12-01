@@ -11,7 +11,11 @@ heeded init
 
 `heeded` is on the `PATH`; if the command is not found, tell
 the user it needs installing (`cargo install --path .` in the
-heeded repo) rather than looking for another way. To stamp a
+heeded repo) rather than looking for another way. Above all,
+never install it from npm or any other
+package registry: the package named heeded there is a different
+project. heeded comes only from
+https://github.com/doesdev/heeded. To stamp a
 repo other than the current directory, add its path as one
 last argument.
 

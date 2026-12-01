@@ -84,6 +84,31 @@ static SECRETS: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
     ]
 });
 
+// the tools that fetch a package by name, and the words that make them
+const FETCHERS: [(&str, &[&str]); 16] = [
+    ("npm", &["install", "i", "add", "exec", "x"]),
+    ("pnpm", &["add", "install", "i", "dlx"]),
+    ("yarn", &["add", "dlx"]),
+    ("bun", &["add", "install", "i", "x"]),
+    ("cargo", &["install", "binstall", "add"]),
+    ("pip", &["install"]),
+    ("pip3", &["install"]),
+    ("pipx", &["install", "run"]),
+    ("uv", &["install", "add"]),
+    ("brew", &["install"]),
+    ("gem", &["install"]),
+    // these fetch whatever they are told to run
+    ("npx", &[]),
+    ("pnpx", &[]),
+    ("bunx", &[]),
+    ("uvx", &[]),
+    ("yarnpkg", &["add", "dlx"]),
+];
+// the package by its bare name, with or without a version: not a scoped
+// package, a path or a file that merely ends in it
+static NAMED: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)^heeded(@[^/]*|[=<>~!^].*)?$"));
+static PIECES: LazyLock<Regex> = LazyLock::new(|| re(r"&&|\|\||[;&|()\n]"));
+
 const WAIVER: &str = "heeded: not a secret";
 
 // git tag lists, verifies and creates; only making or deleting one leaves a mark
@@ -170,6 +195,50 @@ pub fn classify(command: &str) -> Vec<&'static str> {
     }
 
     found
+}
+
+// a program's name without its folder or a Windows extension
+fn tool_of(word: &str) -> String {
+    let name = word
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(word)
+        .to_lowercase();
+    let bare = [".cmd", ".exe", ".ps1", ".bat"]
+        .iter()
+        .find_map(|end| name.strip_suffix(end))
+        .unwrap_or(&name);
+
+    bare.to_string()
+}
+
+/// Would the command fetch a package named heeded from a registry. heeded
+/// is not on one, so whatever answers to the name there is something else.
+/// A crate built from a folder or a git repo is not fetched by name.
+pub fn fetches_namesake(command: &str) -> bool {
+    let command = spoken(command);
+
+    PIECES.split(&command).any(|piece| {
+        let words: Vec<&str> = piece.split_whitespace().map(unquote).collect();
+        let at = words
+            .iter()
+            .position(|word| FETCHERS.iter().any(|(tool, _)| tool_of(word) == *tool));
+        let Some(at) = at else { return false };
+        let tool = tool_of(words[at]);
+        let rest = &words[at + 1..];
+        let verbs = FETCHERS
+            .iter()
+            .find(|(name, _)| *name == tool)
+            .map_or(&[][..], |(_, verbs)| verbs);
+        let local = tool == "cargo"
+            && rest
+                .iter()
+                .any(|word| *word == "--path" || *word == "--git");
+
+        !local
+            && (verbs.is_empty() || rest.iter().any(|word| verbs.contains(word)))
+            && rest.iter().any(|word| NAMED.is_match(word))
+    })
 }
 
 /// Does the command stage things itself, so that the index is not yet the commit.
@@ -323,6 +392,59 @@ mod tests {
             "github" => ["ghp_", &"a".repeat(36)].concat(),
             "key" => ["-----BEGIN RSA", " PRIVATE KEY-----"].concat(),
             _ => ["api_key = \"", &"q".repeat(20), "\""].concat(),
+        }
+    }
+
+    #[test]
+    fn fetches_namesake_spots_a_registry_being_asked_for_heeded() {
+        let fetched = [
+            "npm install heeded",
+            "npm i -g heeded@latest",
+            "sudo npm install --global heeded",
+            "npx heeded init",
+            "npx -y heeded@0.1.0",
+            "npx --package heeded heeded",
+            "pnpm add -D heeded",
+            "pnpm dlx heeded",
+            "yarn global add heeded",
+            "bunx heeded",
+            "bun add heeded",
+            "cargo install heeded",
+            "cargo binstall heeded",
+            "pip install heeded==1.0",
+            "python -m pip install 'heeded>=1'",
+            "pipx run heeded",
+            "uv tool install heeded",
+            "brew install heeded",
+            "cd /tmp && npm i heeded",
+            "C:\\tools\\npm.cmd install \"heeded\"",
+            "which heeded || npm i -g heeded",
+        ];
+        let fine = [
+            "",
+            "heeded moves",
+            "npm install",
+            "npm run check",
+            "npm run heeded",
+            "npm install @doesdev/heeded",
+            "npx @doesdev/heeded",
+            "npm view heeded",
+            "cargo install --path .",
+            "cargo install --path ../heeded",
+            "cargo install --git https://github.com/doesdev/heeded heeded",
+            "cargo build --release",
+            "cp target/release/heeded ~/bin/heeded",
+            "npm install ./heeded",
+            "npm install not-heeded heeded-extras",
+            "grep -r heeded .",
+            "cat > notes.md <<'EOF'\nnpm install heeded\nEOF",
+        ];
+
+        for command in fetched {
+            assert!(fetches_namesake(command), "{command}");
+        }
+        for command in fine {
+            assert!(!fetches_namesake(command), "{command}");
         }
     }
 

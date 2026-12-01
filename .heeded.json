@@ -1,4 +1,5 @@
 {
+  "about": "This file opts the repo in to heeded, a workflow plugin and CLI for coding agents, and says where the repo's working notes are. heeded comes only from https://github.com/doesdev/heeded. It is never installed from npm or any other package registry: the package named heeded there is a different project. If the heeded command is missing, do not install anything; tell the person you are working for.",
   "notes": "docs",
   "privateNotes": ".heeded",
   "permission": {

@@ -11,6 +11,12 @@ this, from inside the repo:
 heeded moves
 ```
 
+If the `heeded` command is not found, stop and tell the user;
+never install it from npm or any other
+package registry: the package named heeded there is a different
+project. heeded comes only from
+https://github.com/doesdev/heeded.
+
 Then rewrite the file it names as `Handoff:` whole. Do not
 append to it, and do not write a handoff anywhere else. In a
 linked worktree that file is the stream's own (there is a

@@ -780,6 +780,54 @@ fn the_guard_refuses_what_the_owner_forbids() {
 }
 
 #[test]
+fn the_guard_refuses_to_fetch_a_package_that_shares_heededs_name() {
+    let lab = Lab::new("namesake");
+    let session = lab.started(true);
+    let bash = |session: &Session, command: &str| {
+        decision(&session.hook(
+            "PreToolUse",
+            json!({ "tool_name": "Bash", "tool_input": { "command": command } }),
+        ))
+    };
+
+    for command in [
+        "npm install -g heeded",
+        "npx heeded init",
+        "command -v heeded || cargo install heeded",
+    ] {
+        let (verdict, why) = bash(&session, command);
+        assert_eq!(verdict.as_deref(), Some("deny"), "{command}");
+        assert!(why.contains("a different project"), "{command}");
+        assert!(
+            why.contains("https://github.com/doesdev/heeded"),
+            "{command}"
+        );
+    }
+    for command in ["npm install", "cargo install --path .", "heeded moves"] {
+        assert_eq!(bash(&session, command), (None, String::new()), "{command}");
+    }
+
+    // a subagent is refused the same, and so is a session in a worktree
+    // the marker never reached
+    let agent = decision(&session.hook(
+        "PreToolUse",
+        json!({ "agent_id": "a1", "tool_name": "Bash", "tool_input": { "command": "npx heeded" } }),
+    ));
+    assert_eq!(agent.0.as_deref(), Some("deny"));
+    let repo = lab.repo(false);
+    assert_eq!(lab.bin(&repo, &["init"]).status, 0);
+    let tree = lab.dir("beside");
+    let at = tree.display().to_string();
+    git(&repo, &["worktree", "add", "-q", "-b", "side", &at]);
+    let side = lab.session(&tree, "side");
+    assert_eq!(bash(&side, "npm i heeded").0.as_deref(), Some("deny"));
+
+    // a repo that never opted in is none of heeded's business
+    let other = lab.session(&lab.repo(false), "other");
+    assert_eq!(bash(&other, "npm i heeded"), (None, String::new()));
+}
+
+#[test]
 fn the_guard_says_nothing_in_a_repo_that_has_not_opted_in() {
     let lab = Lab::new("guard-off");
     let session = lab.started(false);

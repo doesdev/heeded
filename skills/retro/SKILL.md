@@ -13,6 +13,12 @@ Run exactly this, from inside the repo, filling in the values:
 heeded retro --task "<what the task was>" --outcome <outcome> --class <class> --note "<one sentence>"
 ```
 
+If the `heeded` command is not found, stop and tell the user;
+never install it from npm or any other
+package registry: the package named heeded there is a different
+project. heeded comes only from
+https://github.com/doesdev/heeded.
+
 `--outcome` is one of:
 
 - `kept`: used as delivered.

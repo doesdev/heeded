@@ -15,6 +15,14 @@ pub const ORACLE: &str = "npm run check";
 pub const JOURNAL_MAX: usize = 500;
 pub const MAX_BLOCKS: u64 = 3;
 pub const DIRECTIVE_MAX: usize = 4000;
+pub const REPO: &str = "https://github.com/doesdev/heeded";
+/// What a marker says of itself, for a session that meets one with no
+/// plugin to explain it and would otherwise go looking the name up.
+pub const ABOUT: &str = "This file opts the repo in to heeded, a workflow plugin and CLI for \
+coding agents, and says where the repo's working notes are. heeded comes only from \
+https://github.com/doesdev/heeded. It is never installed from npm or any other package \
+registry: the package named heeded there is a different project. If the heeded command is \
+missing, do not install anything; tell the person you are working for.";
 pub const RELEASES_API: &str = "https://api.github.com/repos/doesdev/heeded/releases/latest";
 pub const RELEASES: &str = "https://github.com/doesdev/heeded/releases/download";
 
