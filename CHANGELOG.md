@@ -2,6 +2,37 @@
 
 ## [Unreleased]
 
+### Added
+
+- You can run several lines of work in one repo at once. Give each
+  a worktree (`git worktree add <folder> -b <branch>`): a session
+  started there is a stream, named for its branch, with a handoff
+  and journal of its own. The main checkout keeps the project's
+  handoff, as before.
+- `heeded streams` lists every stream: its branch, its handoff, the
+  moves since, the files it changed, and the files changed in more
+  than one place. Each session is told about the others when it
+  starts.
+- When a stream's branch is merged or deleted, the main checkout is
+  asked to carry what its handoff left open into the project's, and
+  `heeded streams --drop <name>` removes it.
+- `heeded decision "<title>"` starts the next decision record,
+  numbered past every branch and worktree, so two streams never take
+  the same number.
+- Newly stamped notes merge `rework.jsonl` from two branches without
+  a conflict.
+
+### Fixed
+
+- A session is no longer made to hand off another session's work in
+  the same checkout, and a handoff written by one no longer lets the
+  other stop with its own work unrecorded. A second session there is
+  told to take a worktree.
+- A worktree of a repo that keeps its handoff in private notes is now
+  gated. It was left alone.
+- A worktree made outside the repo's folder is now gated, and its
+  commits and pushes are checked. Neither was.
+
 ## [0.17.0] - 2026-10-23
 
 ### Added

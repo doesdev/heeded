@@ -11,6 +11,8 @@ pub struct Event {
     pub cwd: Option<String>,
     pub agent: Option<String>,
     pub tool: Option<String>,
+    /// Which tool call this is, so its before and after can be paired.
+    pub call: Option<String>,
     pub input: Value,
 }
 
@@ -86,6 +88,7 @@ impl Harness for Claude {
             cwd: string(input, "cwd"),
             agent: string(input, "agent_id"),
             tool: string(input, "tool_name"),
+            call: string(input, "tool_use_id"),
             input: input.get("tool_input").cloned().unwrap_or(Value::Null),
         }
     }
@@ -191,6 +194,7 @@ impl Harness for Cursor {
             cwd: None,
             agent: None,
             tool,
+            call: string(input, "tool_use_id"),
             input: tool_input,
         }
     }

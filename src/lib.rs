@@ -14,6 +14,7 @@ pub mod harness;
 pub mod journal;
 pub mod notes;
 pub mod paths;
+pub mod presence;
 pub mod rework;
 pub mod scaffold;
 pub mod session;
@@ -21,6 +22,7 @@ pub mod settings;
 pub mod sha256;
 pub mod snapshot;
 pub mod store;
+pub mod streams;
 pub mod update;
 pub mod wizard;
 
@@ -52,7 +54,14 @@ pub fn hook() -> Result<Emitted, String> {
     let outcome = match event.name.as_deref() {
         None => Outcome::default(),
         Some(_) if !marked(Path::new(&event.dir)) && !store.has(id) => Outcome::default(),
-        Some("pre") => guard::Guard::new(&home_dir(), &store).check(&event),
+        Some("pre") => {
+            let outcome = guard::Guard::new(&home_dir(), &store).check(&event);
+            // a refused call never runs, so there is nothing to mark
+            if outcome.deny.is_none() {
+                gate::before(&store, &event);
+            }
+            outcome
+        }
         Some(_) => gate::handle(&store, &home_dir(), &event)?,
     };
 

@@ -13,8 +13,8 @@ use crate::commit::{
 use crate::consts::MARKER;
 use crate::git::{git, root_and_common};
 use crate::harness::{Event, Outcome};
-use crate::notes::{apart_of, notes_of};
-use crate::paths::{clean, resolve, within};
+use crate::notes::{apart_of, notes_of, project_of};
+use crate::paths::{resolve, within};
 use crate::settings::{get_str, settings_files, settings_for};
 use crate::snapshot::fingerprint;
 use crate::store::Store;
@@ -278,12 +278,11 @@ the main session will ask."
     }
 
     fn judge(&self, event: &Event) -> Outcome {
-        // the nearest marker, found without git: most tool calls end here
-        let dir = clean(Path::new(&event.dir));
-        let Some(root) = dir.ancestors().find(|at| at.join(MARKER).exists()) else {
+        // the nearest marker, or the main checkout's from a worktree of it,
+        // found without git: most tool calls end here
+        let Some(root) = project_of(Path::new(&event.dir)) else {
             return Outcome::default();
         };
-        let root = root.to_path_buf();
 
         let tool = event.tool.as_deref().unwrap_or("");
         if tool == "Edit" || tool == "Write" {

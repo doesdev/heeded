@@ -53,3 +53,7 @@ Then:
 - The repo is now gated: a session that changes it cannot
   stop until the handoff (in the private folder, if there is
   one) is rewritten.
+- To run a second line of work beside this one, give it a
+  worktree (`git worktree add <folder> -b <branch>`). A session
+  started there is a stream with a handoff of its own, and
+  `heeded streams` lists them.

@@ -1,6 +1,6 @@
 # Plan: heeded as a portable workflow plugin
 
-Last updated: 2026-10-23T03:10Z
+Last updated: 2026-12-01T13:37Z
 
 ## Why this repo, why now
 
@@ -54,6 +54,8 @@ identical interface, never overwriting what is there:
   rework.jsonl          one line per finished task (see below)
   journal.jsonl         one line per move, written by a hook;
                         ignored by the `.gitignore` beside it
+  streams/<name>/       a handoff and journal for each linked
+                        worktree a session has started in (0035)
 ```
 
 The notes folder is the repo's choice (0011): anywhere in the
@@ -87,6 +89,15 @@ no bash and no Node, at about 11 ms a call where nothing is owed.
   repo, append one line to the journal
 - stop (built): refuse to end a turn while any journaled move
   is newer than the last write to the handoff
+- streams (built, 0035): the main checkout keeps the project's
+  handoff; every linked worktree a session starts in is a
+  stream, named for its branch, with a handoff and journal of
+  its own. `heeded streams` lists them and the files they
+  share, and each session is told at its start. A merged
+  stream is folded into the project's handoff and dropped.
+- shared checkout (built, 0035): two sessions in one checkout
+  each owe only what changed during their own tool calls, and
+  the second is told to take a worktree
 - pre-edit: when the edit touches a trigger path (dependency
   manifests, migrations, public interface dirs), require a
   decision record newer than the plan, or block with a
@@ -189,6 +200,9 @@ One record each in `docs/decisions/`:
     started in a stamped worktree keeps that worktree's handoff.
 34. 0034: the oracle is a setting, `checks.oracle`; commit and
     push can be `forbidden`.
+35. 0035: a linked worktree is a stream with its own handoff;
+    two sessions in one checkout no longer settle each other's
+    work; `heeded streams` and `heeded decision`. Amends 0033.
 
 ## Constraints added on 2026-10-09
 
@@ -285,6 +299,25 @@ his to overturn:
 - `heeded retro`, with a closed set of three outcomes that
   the plan had not named.
 
+## Built on 2026-12-01 in a cloud session, not yet run for real
+
+That session had no handoff: the private notes are not in a
+clone (0035 says why that is left so). So "the list above" in
+the next section is still the 2026-10-09 one, untouched here.
+
+0035, streams. Andrew agreed to the approach and asked for it
+built. It is tested against real git worktrees and replayed hook
+events, and has never run under Claude Code. To check on a real
+machine before trusting it:
+
+- that `PreToolUse` and `PostToolUse` carry the same
+  `tool_use_id` (taken from the docs, not probed)
+- a session started with `--worktree`, and one started by hand
+  in a worktree beside the repo: each is told it is a stream
+  and is refused at stop against its own handoff
+- two sessions in the main checkout: the reader is not refused,
+  and each writer still is
+
 ## Next session
 
 1. Read this file and `.heeded/handoff.md`.
@@ -300,7 +333,12 @@ his to overturn:
 6. Try gazelle-audio again: `heeded init --notes` into its
    private checkout, `permission.commit` set to `allow`
    there, and see what the long oracle and real subagents do.
+   Its feature worktrees are now streams (0035).
 7. Layer 3, the CI checks, as `heeded` subcommands.
+8. Run the three checks on 0035 above with it installed.
+9. `permission.commit` by branch, if streams prove out: a
+   stream commits freely and only the merge is asked (0035
+   left it unbuilt).
 
 ## On the work machine (Cursor)
 

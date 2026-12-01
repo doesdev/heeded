@@ -1113,62 +1113,321 @@ fn committing_the_handoff_alone_does_not_make_it_stale() {
     assert_eq!(session.stop().status, 2);
 }
 
+// streams
+
 #[test]
-fn a_session_started_in_a_stamped_worktree_keeps_its_own_handoff() {
+fn a_session_started_in_a_worktree_is_a_stream_with_its_own_handoff() {
     let lab = Lab::new("side-session");
     let main = lab.started(true);
     let repo = &main.repo;
-    let tree = repo.join(".claude").join("worktrees").join("side");
-    let cwd = tree.display().to_string();
-    git(repo, &["worktree", "add", "-q", "-b", "side", &cwd]);
-    let side = lab.session(repo, "side");
-    let at = |event: &str, extra: serde_json::Value| {
-        let mut input = json!({ "cwd": cwd });
-        if let serde_json::Value::Object(extra) = extra {
-            input.as_object_mut().unwrap().extend(extra);
-        }
-        side.hook(event, input)
-    };
-    let edit = |file: &str, text: &str| {
-        write(&tree, file, text);
-        at(
-            "PostToolUse",
-            json!({ "tool_name": "Write", "tool_input": { "file_path": tree.join(file).display().to_string() } }),
-        )
-    };
+    let side = lab.stream(repo, "side", "side");
+    let tree = &side.tree;
+    let handoff = ".heeded/streams/side/handoff.md";
 
-    let told = at("SessionStart", json!({})).stdout;
+    // the notes are tracked, so the stream's are the ones its branch carries
+    let told = side.start().stdout;
+    assert!(told.contains("a stream of its own, `side`, on branch side"));
     assert!(told.contains(&format!(
-        "working notes are in {}",
-        tree.join(NOTES).display()
+        "{} is a blank heeded just wrote",
+        native(tree, handoff)
     )));
+    assert!(told.contains(&format!("never the project's ({})", native(tree, HANDOFF))));
+    assert!(told.contains(&format!("plan.md in {}", tree.join(NOTES).display())));
+    let facts: serde_json::Value =
+        serde_json::from_str(&read(&tree.join(".heeded/streams/side/stream.json"))).unwrap();
+    assert_eq!(facts["branch"], json!("side"));
+    assert_eq!(
+        facts["from"].as_str().unwrap(),
+        git_out(repo, &["rev-parse", "HEAD"]).trim()
+    );
 
-    edit("lib/side.js", "side\n");
-    at(
+    side.edit("lib/side.js", "side\n");
+    side.hook(
         "PostToolUse",
         json!({ "tool_name": "Bash", "tool_input": { "command": "npm test" } }),
     );
-    let refused = at("Stop", json!({}));
+    let refused = side.stop();
     assert_eq!(refused.status, 2);
-    assert!(refused.stderr.contains(&native(&tree, HANDOFF)));
+    assert!(refused.stderr.contains(&native(tree, handoff)));
     assert!(refused.stderr.contains("- Write lib/side.js"));
     assert!(!refused.stderr.contains("- Write .claude/worktrees"));
 
-    edit(HANDOFF, "# Handoff\n\nSide work.\n");
-    assert_eq!(at("Stop", json!({})).status, 0);
-
-    // a later event from the project's folder is still the worktree's
-    side.prompt();
+    side.edit(handoff, "# Handoff\n\nSide work.\n");
     assert_eq!(side.stop().status, 0);
 
+    // a later event from the project's folder is still the worktree's
+    side.session.prompt();
+    assert_eq!(side.session.stop().status, 0);
+
+    // a second session there is told what the first left, not a blank
+    let next = lab.session(repo, "side-again");
+    let told = next
+        .hook("SessionStart", json!({ "cwd": tree.display().to_string() }))
+        .stdout;
+    assert!(told.contains(&format!("read {}", native(tree, handoff))));
+    assert!(!told.contains("blank"));
+
     assert_eq!(read(&repo.join(HANDOFF)), "# Handoff\n");
+    assert_eq!(read(&tree.join(HANDOFF)), "# Handoff\n");
     assert!(main.journal().is_empty());
+    assert_eq!(main.stop().status, 0);
     assert_eq!(
-        moves(&journal(&tree.join(JOURNAL))),
-        vec![pair("Write", "lib/side.js"), pair("Write", HANDOFF),]
+        moves(&journal(&tree.join(".heeded/streams/side/journal.jsonl"))),
+        vec![pair("Write", "lib/side.js"), pair("Write", handoff)]
     );
-    let listed = lab.bin(repo, &["moves"]).stdout;
-    assert!(listed.contains("No moves since"));
+    let listed = lab.bin(tree, &["moves"]).stdout;
+    assert!(listed.contains("Stream: side\n"));
+    assert!(listed.contains(&format!("Handoff: {}", native(tree, handoff))));
+    assert!(lab.bin(repo, &["moves"]).stdout.contains("No moves since"));
+}
+
+#[test]
+fn a_worktree_of_a_repo_with_hidden_notes_is_a_stream_kept_in_the_main_checkout() {
+    let lab = Lab::new("hidden-stream");
+    let repo = lab.repo(false);
+    assert_eq!(lab.bin(&repo, &["init"]).status, 0);
+    let main = lab.session(&repo, "main");
+    main.start();
+
+    // made by hand beside the repo, and the session is started in it
+    let tree = lab.dir("beside");
+    let at = tree.display().to_string();
+    git(&repo, &["worktree", "add", "-q", "-b", "feature/side", &at]);
+    assert!(!exists(&tree.join(MARKER)));
+    let side = lab.session(&tree, "side");
+    let home = repo.join(".heeded/streams/feature-side");
+    let handoff = home.join("handoff.md");
+    let wrote = |text: &str| {
+        std::fs::write(&handoff, text).unwrap();
+        side.hook(
+            "PostToolUse",
+            json!({ "tool_name": "Write", "tool_input": { "file_path": handoff.display().to_string() } }),
+        )
+    };
+
+    let told = side.start().stdout;
+    assert!(told.contains("a stream of its own, `feature-side`, on branch feature/side"));
+    assert!(told.contains(&format!(
+        "{} is a blank heeded just wrote",
+        handoff.display()
+    )));
+    assert!(told.contains(&format!("read {} for where", native(&repo, HANDOFF))));
+    assert!(told.contains(&format!("plan.md in {}", repo.join(NOTES).display())));
+
+    side.edit("lib/x.js", "x\n");
+    let refused = side.stop();
+    assert_eq!(refused.status, 2);
+    assert!(refused.stderr.contains(&handoff.display().to_string()));
+    assert!(refused.stderr.contains("- Edit lib/x.js"));
+
+    // none of it is the main checkout's work
+    assert_eq!(main.stop().status, 0);
+    assert!(main.journal().is_empty());
+
+    wrote("# Handoff\n\nSide work.\n");
+    assert_eq!(side.stop().status, 0);
+    assert_eq!(
+        read(&repo.join(HANDOFF)),
+        include_str!("../templates/notes/handoff.md")
+    );
+
+    // deleting the stream's handoff is not a way past the gate
+    side.edit("lib/y.js", "y\n");
+    std::fs::remove_file(&handoff).unwrap();
+    side.bash("Remove it", || {});
+    let refused = side.stop();
+    assert_eq!(refused.status, 2);
+    assert!(refused.stderr.contains("is gone"));
+    assert!(!exists(&handoff));
+    wrote("# Handoff\n\nMore side work.\n");
+    assert_eq!(side.stop().status, 0);
+
+    // the commands a session runs there find the same notes
+    let listed = lab.bin(&tree, &["moves"]).stdout;
+    assert!(listed.contains("Stream: feature-side\n"));
+    assert!(listed.contains(&format!("Handoff: {}", handoff.display())));
+    let logged = lab.bin(
+        &tree,
+        &[
+            "retro",
+            "--task",
+            "Side",
+            "--outcome",
+            "kept",
+            "--class",
+            "none",
+        ],
+    );
+    assert_eq!(logged.status, 0, "{}", logged.stderr);
+    assert!(read(&repo.join(".heeded/rework.jsonl")).contains("\"task\":\"Side\""));
+
+    // and a commit there is the stamped repo's to judge
+    write(&tree, "lib/z.js", "z\n");
+    git(&tree, &["add", "-A"]);
+    let asked = decision(&side.hook(
+        "PreToolUse",
+        json!({ "tool_name": "Bash", "tool_input": { "command": "git commit -m z" } }),
+    ));
+    assert_eq!(asked.0.as_deref(), Some("ask"));
+}
+
+#[test]
+fn private_notes_keep_every_worktrees_handoff_and_a_fresh_clone_has_none() {
+    let lab = Lab::new("private-stream");
+    let repo = lab.repo(false);
+    let args = [
+        "init",
+        "--tracked",
+        "--notes",
+        "docs",
+        "--private",
+        ".private",
+    ];
+    assert_eq!(lab.bin(&repo, &args).status, 0);
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "Stamp"]);
+    let side = lab.stream(&repo, "side", "side");
+    let handoff = repo.join(".private/streams/side/handoff.md");
+
+    // the marker and the notes came with the branch; the private folder
+    // exists only in the main checkout
+    assert!(exists(&side.tree.join(MARKER)));
+    assert!(!exists(&side.tree.join(".private")));
+    let told = side.start().stdout;
+    assert!(told.contains(&format!(
+        "{} is a blank heeded just wrote",
+        handoff.display()
+    )));
+    assert!(told.contains(&format!("plan.md in {}", side.tree.join("docs").display())));
+    side.edit("lib/x.js", "x\n");
+    let refused = side.stop();
+    assert_eq!(refused.status, 2);
+    assert!(refused.stderr.contains(&handoff.display().to_string()));
+    assert!(!git_out(&repo, &["status", "--porcelain", "-uall"]).contains(".private"));
+
+    // a clone has no private notes, so a session in it is one task with
+    // no handoff: nothing is said, and nothing is owed
+    let clone = lab.dir("clone");
+    let from = repo.display().to_string();
+    git(
+        &lab.tmp,
+        &["clone", "-q", &from, &clone.display().to_string()],
+    );
+    let cloud = lab.session(&clone, "cloud");
+    assert_eq!(cloud.start().stdout, "");
+    cloud.edit("lib/c.js", "c\n");
+    assert_eq!(cloud.stop().status, 0);
+}
+
+#[test]
+fn a_session_is_told_of_the_other_streams_and_the_files_they_share() {
+    let lab = Lab::new("brief");
+    let main = lab.started(true);
+    let repo = &main.repo;
+    let commit = |at: &std::path::Path, message: &str| {
+        git(at, &["add", "-A"]);
+        git(at, &["commit", "-q", "-m", message]);
+    };
+
+    // with no other line of work there is nothing to say
+    assert!(!lab.session(repo, "alone").start().stdout.contains("stream"));
+
+    let side = lab.stream(repo, "side", "side");
+    side.start();
+    side.edit("README.md", "side\n");
+    side.edit("lib/side.js", "side\n");
+    commit(&side.tree, "Side work");
+    write(repo, "README.md", "main\n");
+    write(repo, "lib/main.js", "main\n");
+    commit(repo, "Main work");
+
+    let told = lab.session(repo, "main-again").start().stdout;
+    assert!(told.contains(&format!(
+        "- stream `side`: branch side, in {}, ",
+        side.tree.display()
+    )));
+    assert!(told.contains("files changed both here and there"));
+    assert!(told.contains("- stream `side`: README.md\n") || told.ends_with("`side`: README.md"));
+
+    let again = lab.session(repo, "side-again");
+    let told = again
+        .hook(
+            "SessionStart",
+            json!({ "cwd": side.tree.display().to_string() }),
+        )
+        .stdout;
+    assert!(told.contains("- the main checkout: README.md"));
+    assert!(!told.contains("lib/main.js"));
+}
+
+// shared checkouts
+
+#[test]
+fn a_session_owes_nothing_for_another_sessions_work_in_its_checkout() {
+    let lab = Lab::new("shared");
+    let a = lab.started(true);
+    let b = lab.session(&a.repo, "reader");
+    b.start();
+
+    // told once, when the other is first found mid-turn
+    assert_eq!(a.prompt().stdout, "");
+    let told = b.prompt().stdout;
+    assert!(told.contains("another session (session_") && told.contains("worktree of your own"));
+    assert_eq!(b.prompt().stdout, "");
+
+    a.writes("a1", "a.txt", "a\n");
+    b.call("b1", "Bash", json!({ "description": "List files" }), || {});
+    assert_eq!(b.stop().status, 0);
+
+    // b's own work is still b's, and a's handoff does not settle it
+    b.prompt();
+    b.writes("b2", "b.txt", "b\n");
+    a.writes("a2", HANDOFF, "# Handoff\n\nAdded a.\n");
+    assert_eq!(a.stop().status, 0);
+    let refused = b.stop();
+    assert_eq!(refused.status, 2);
+    assert!(refused.stderr.contains("- Edit b.txt"));
+    assert!(!refused.stderr.contains("a.txt"));
+
+    b.writes("b3", HANDOFF, "# Handoff\n\nAdded a and b.\n");
+    assert_eq!(b.stop().status, 0);
+    assert_eq!(
+        moves(&a.journal()),
+        vec![
+            pair("Edit", "a.txt"),
+            pair("Edit", "b.txt"),
+            pair("Edit", HANDOFF),
+            pair("Edit", HANDOFF)
+        ]
+    );
+
+    // a command of b's that never came back may have changed things
+    a.prompt();
+    b.prompt();
+    b.hook(
+        "PreToolUse",
+        json!({ "tool_name": "Bash", "tool_use_id": "b4", "tool_input": { "command": "false" } }),
+    );
+    write(&a.repo, "c.txt", "c\n");
+    assert_eq!(b.stop().status, 2);
+}
+
+#[test]
+fn a_session_alone_in_its_checkout_is_judged_as_before_with_calls_marked() {
+    let lab = Lab::new("alone");
+    let session = lab.started(true);
+    session.prompt();
+
+    session.writes("c1", "one.txt", "one\n");
+    // between calls, in the middle of a turn, a change is still its own
+    write(&session.repo, "two.txt", "two\n");
+    session.call("c2", "Bash", json!({ "description": "Look" }), || {});
+    let refused = session.stop();
+    assert_eq!(refused.status, 2);
+    assert!(refused.stderr.contains("- Edit one.txt\n- Bash Look"));
+
+    session.writes("c3", HANDOFF, "# Handoff\n\nDid.\n");
+    assert_eq!(session.stop().status, 0);
 }
 
 #[test]

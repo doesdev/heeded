@@ -12,8 +12,10 @@ heeded moves
 ```
 
 Then rewrite the file it names as `Handoff:` whole. Do not
-append to it, and do not write a handoff anywhere else.
-The shape is fixed:
+append to it, and do not write a handoff anywhere else. In a
+linked worktree that file is the stream's own (there is a
+`Stream:` line above it): write that one and leave the
+project's handoff alone. The shape is fixed:
 
 ```
 # Handoff
@@ -38,6 +40,11 @@ Last session: <the "Now" value> (<agent, such as Claude Code>, <model>)
   session. Carry forward what is still true from the old
   file; drop what no longer is.
 - **Next**: the one thing to start on.
+
+If it lists streams that are done with, this is the main
+checkout and their work is now here. For each, read the
+handoff it names, carry what is still open into this one, then
+run the `heeded streams --drop` it gives.
 
 Write for a reader with none of this conversation. Never take
 the time from memory. Make this the last change of the turn:

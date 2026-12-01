@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
-use crate::consts::{MARKER, NOTES};
-use crate::paths::resolve;
+use crate::consts::{HANDOFF, MARKER, NOTES, STREAMS};
+use crate::paths::{clean, resolve};
 
 // the marker as JSON; `Ok(None)` when there is none
 fn marker_of(root: &Path) -> Result<Option<serde_json::Value>, String> {
@@ -71,7 +71,114 @@ pub fn apart_of(root: &Path) -> Option<PathBuf> {
         .filter(|private| *private != notes)
 }
 
-/// Is there a marker in this folder or any folder above it.
+// the main checkout a linked worktree belongs to, read from its `.git`
+// file and the `commondir` beside what that names, without starting git
+fn main_of(top: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(top.join(".git")).ok()?;
+    let own = resolve(top, text.trim().strip_prefix("gitdir:")?.trim());
+    let shared = std::fs::read_to_string(own.join("commondir")).ok()?;
+    let common = resolve(&own, shared.trim());
+
+    if common.file_name()? != ".git" {
+        return None;
+    }
+
+    common.parent().map(Path::to_path_buf)
+}
+
+/// The stamped folder `dir` belongs to: the nearest one at or above it
+/// that holds a marker, or the main checkout that does when `dir` is in a
+/// linked worktree, where a hidden marker is never checked out. No git.
+pub fn project_of(dir: &Path) -> Option<PathBuf> {
+    clean(dir).ancestors().find_map(|at| {
+        if at.join(MARKER).exists() {
+            return Some(at.to_path_buf());
+        }
+
+        main_of(at).filter(|main| main.join(MARKER).exists())
+    })
+}
+
+/// Is `dir` in a repo that opted in.
 pub fn marked(dir: &Path) -> bool {
-    dir.ancestors().any(|at| at.join(MARKER).exists())
+    project_of(dir).is_some()
+}
+
+/// A branch's name as a folder's: anything a path could trip on is a dash.
+pub fn slug(name: &str) -> String {
+    let safe: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || "._-".contains(c) {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let safe = safe.trim_matches(['.', '-']);
+
+    if safe.is_empty() {
+        "stream".to_string()
+    } else {
+        safe.to_string()
+    }
+}
+
+/// Where one checkout keeps what heeded reads and writes.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Place {
+    /// The checkout whose marker is in force: this one, else the main one.
+    pub stamp: Option<PathBuf>,
+    pub notes: Option<PathBuf>,
+    /// The folder with the project's own handoff.
+    pub base: Option<PathBuf>,
+    /// The folder with this checkout's handoff and journal.
+    pub home: Option<PathBuf>,
+    /// Set in a linked worktree: the stream it is, named for its branch.
+    pub stream: Option<String>,
+}
+
+/// The main checkout keeps the project's handoff, whatever branch it is
+/// on. A linked worktree is a stream: its handoff and journal are in a
+/// folder of their own under the project's. That folder is the worktree's
+/// own when its branch carries the notes, and the main checkout's when
+/// they are hidden or private, which is the only copy there is.
+pub fn place_of(root: &Path, main: Option<&Path>, branch: Option<&str>) -> Result<Place, String> {
+    let notes = notes_of(root)?;
+    let own = private_of(root)?;
+    let stamp = notes.as_ref().map(|_| root.to_path_buf());
+    let Some(main) = main.filter(|main| *main != root) else {
+        return Ok(Place {
+            stamp,
+            notes,
+            base: own.clone(),
+            home: own,
+            stream: None,
+        });
+    };
+
+    let theirs = private_of(main).ok().flatten();
+    let has = |dir: &Option<PathBuf>| dir.as_ref().is_some_and(|dir| dir.join(HANDOFF).is_file());
+    let base = if has(&own) || theirs.is_none() {
+        own
+    } else if has(&theirs) || own.is_none() {
+        theirs
+    } else {
+        own
+    };
+    let folder = root.file_name().map(|name| name.to_string_lossy());
+    let name = slug(branch.or(folder.as_deref()).unwrap_or_default());
+
+    Ok(Place {
+        stamp: stamp.or_else(|| stamp_of(main)),
+        notes: notes.or_else(|| notes_of(main).ok().flatten()),
+        home: base.as_ref().map(|base| base.join(STREAMS).join(&name)),
+        stream: base.as_ref().map(|_| name),
+        base,
+    })
+}
+
+fn stamp_of(root: &Path) -> Option<PathBuf> {
+    notes_of(root).ok().flatten().map(|_| root.to_path_buf())
 }

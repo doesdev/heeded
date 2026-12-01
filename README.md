@@ -7,7 +7,8 @@ small workflow contract in any repo that opts in. One Rust binary
 is both the CLI and the hook. So far: `heeded init` stamps a repo with a
 notes folder, a hook logs every move that changes the repo to a
 journal there, and a session cannot stop while any of those
-moves is newer than the handoff.
+moves is newer than the handoff. Each worktree is a line of work
+of its own, with its own handoff, so several can run at once.
 
 The plan is in [docs/plan.md](docs/plan.md) and the reasons in
 [docs/decisions](docs/decisions). The state of play is a handoff
@@ -49,6 +50,8 @@ heeded init [dir]                   # stamp a repo; never overwrites
 heeded init --notes private/notes   # with the notes somewhere else
 heeded init --tracked               # with the notes committed to the repo
 heeded moves [dir]                  # what changed since the last handoff
+heeded streams [dir]                # the lines of work under way
+heeded decision "<title>"           # start the next decision record
 heeded retro --task ... --outcome ... --class ...   # log how a task went
 heeded config                       # step through your settings
 heeded help [command]
@@ -78,7 +81,9 @@ its working notes live:
   decisions/      one record per decision
   rework.jsonl    one line per finished task
   journal.jsonl   one line per move, written by a hook; ignored
+  streams/        one folder per stream: its handoff and journal
   .gitignore      ignores the journal
+  .gitattributes  merges rework.jsonl from two branches by union
 ```
 
 The notes are private by default: `heeded init` hides the marker
@@ -100,6 +105,53 @@ handoff and journal a folder of their own:
 private folder holds a `.gitignore` of `*`, so git never sees it in
 any clone, and a commit carrying anything from it is refused. (This
 repo is set up this way.)
+
+## Working in parallel
+
+One checkout holds one line of work. For a second, make a
+worktree and start a session in it:
+
+```sh
+git worktree add ../myrepo-search -b search
+```
+
+Claude Code's `--worktree` does the same. That session is a
+stream, named for its branch. It has its own handoff and journal
+in `streams/search/`, is gated on those, and is told to read the
+project's handoff and never write it. The main checkout keeps the
+project's handoff, whatever branch it is on.
+
+Where the stream's folder is depends on where the notes are.
+Hidden or private notes exist only in the main checkout, so the
+folder is there, and every worktree on the machine finds it. Notes
+committed with `--tracked` are on the stream's own branch, under a
+path nothing else writes, so they merge without a conflict.
+
+```sh
+heeded streams                 # every stream, and what they share
+heeded streams --drop search   # once its branch is merged or gone
+```
+
+`heeded streams` shows each stream's branch, folder and handoff,
+the moves since it was written, the files it changed that the main
+checkout does not have, and the files changed in more than one
+place. A session is told about the other streams when it starts.
+When a stream's branch is merged, the main checkout is asked to
+carry what its handoff left open into the project's, then drop it.
+
+Two sessions in the same checkout are told apart as far as they
+can be: each owes a handoff only for what changed during its own
+tool calls, and one's handoff does not settle the other's work. The
+second is told to take a worktree, because neither can trust a
+check run over the other's half-done edit.
+
+A fresh clone has no hidden or private notes. A session in one,
+such as a cloud session, is not gated: it is one task, and its
+branch is its record.
+
+`heeded decision "<title>"` starts a decision record with the
+next number past every branch and worktree, so two streams never
+take the same one.
 
 ## Settings
 

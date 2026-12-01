@@ -39,6 +39,11 @@ impl Store {
         let _ = std::fs::write(self.file_for(id), state.to_string());
     }
 
+    /// The folder itself, for what is kept beside the session files.
+    pub fn dir(&self) -> &std::path::Path {
+        &self.dir
+    }
+
     pub fn has(&self, id: &str) -> bool {
         self.file_for(id).exists()
     }

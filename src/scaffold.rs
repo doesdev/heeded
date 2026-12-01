@@ -13,7 +13,11 @@ const EXCLUDE: &str = "info/exclude";
 const IGNORE_ALL: &str = "*\n";
 
 // the templates folder, built in; sorted the way a directory walk sorts them
-const NOTES_TEMPLATES: [(&str, &str); 5] = [
+const NOTES_TEMPLATES: [(&str, &str); 6] = [
+    (
+        ".gitattributes",
+        include_str!("../templates/notes/.gitattributes"),
+    ),
     (".gitignore", include_str!("../templates/notes/.gitignore")),
     (
         "decisions/README.md",
