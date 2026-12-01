@@ -13,6 +13,9 @@ pub struct Event {
     pub tool: Option<String>,
     /// Which tool call this is, so its before and after can be paired.
     pub call: Option<String>,
+    /// Other ids this session's subagent may report under, where a
+    /// harness gives a subagent a conversation of its own.
+    pub aliases: Vec<String>,
     pub input: Value,
 }
 
@@ -89,6 +92,7 @@ impl Harness for Claude {
             agent: string(input, "agent_id"),
             tool: string(input, "tool_name"),
             call: string(input, "tool_use_id"),
+            aliases: vec![],
             input: input.get("tool_input").cloned().unwrap_or(Value::Null),
         }
     }
@@ -134,9 +138,50 @@ impl Harness for Claude {
     }
 }
 
-/// Written from Cursor's published docs on 2026-10-09 and never run inside
-/// Cursor. Decision 0014 lists what was confirmed and what was not.
+/// Never run inside Cursor by heeded. Written from Cursor's docs on
+/// 2026-10-09, then corrected on 2026-12-01 against open-source plugins
+/// that were: payloads the Entire CLI captured from real sessions, the
+/// claude-mem adapter, and Cursor's own published plugins. Decision 0038
+/// says which claims rest on which.
 pub struct Cursor;
+
+// Cursor's tools by the names the core knows. An edit is `StrReplace`
+// there; the others are spellings seen or likely, and cost nothing.
+fn cursor_tool(name: &str) -> String {
+    match name {
+        "Shell" => "Bash",
+        "StrReplace" | "MultiEdit" | "SearchReplace" | "ApplyPatch" | "Delete" => "Edit",
+        "EditNotebook" => "NotebookEdit",
+        other => other,
+    }
+    .to_string()
+}
+
+fn filled(input: &Value, key: &str) -> Option<String> {
+    string(input, key).filter(|text| !text.trim().is_empty())
+}
+
+// the file a tool call names: `file_path` in hook input, `path` in
+// Cursor's own transcripts, so either is taken
+fn cursor_file(tool_input: &Value) -> Option<String> {
+    ["file_path", "path", "target_file"]
+        .iter()
+        .find_map(|key| filled(tool_input, key))
+}
+
+// Cursor gives a session no working directory. Where a call happened is
+// what the call says: a shell command's `working_directory`, or the folder
+// of the file a file tool names.
+fn cursor_cwd(input: &Value, tool: Option<&str>, tool_input: &Value) -> Option<String> {
+    if tool == Some("Bash") {
+        return filled(tool_input, "working_directory").or_else(|| filled(input, "cwd"));
+    }
+
+    let file = cursor_file(tool_input)?;
+    let folder = std::path::Path::new(&file).parent()?;
+
+    (folder.is_absolute()).then(|| folder.display().to_string())
+}
 
 impl Harness for Cursor {
     fn parse(&self, input: &Value, env: &dyn Fn(&str) -> Option<String>) -> Event {
@@ -144,16 +189,22 @@ impl Harness for Cursor {
         let event = string(input, "hook_event_name")
             .unwrap_or_default()
             .to_lowercase();
+        // a turn the user cut short, or that failed, is not one to answer
+        // with a follow-up: the agent would start again unasked
+        let ended = string(input, "status").is_none_or(|status| status == "completed");
         let name = match event.as_str() {
             "sessionstart" => Some("start"),
             "pretooluse" | "beforeshellexecution" => Some("pre"),
             "beforesubmitprompt" | "userpromptsubmit" => Some("prompt"),
             "posttooluse" | "afterfileedit" | "aftershellexecution" => Some("tool"),
-            "stop" => Some("stop"),
+            "subagentstart" => Some("agent-start"),
+            "subagentstop" => Some("agent-stop"),
+            "stop" if ended => Some("stop"),
+            "stop" => Some("pause"),
             _ => None,
         };
         // the older per-tool events carry no tool name
-        let (tool, tool_input) = match event.as_str() {
+        let (tool, mut tool_input) = match event.as_str() {
             "afterfileedit" => (
                 Some("Write".to_string()),
                 json!({ "file_path": input.get("file_path") }),
@@ -163,38 +214,49 @@ impl Harness for Cursor {
                 Some("Bash".to_string()),
                 json!({ "command": input.get("command") }),
             ),
-            _ => {
-                let tool = string(input, "tool_name").map(|tool| match tool.as_str() {
-                    "Shell" => "Bash".to_string(),
-                    _ => tool,
-                });
-                (
-                    tool,
-                    input.get("tool_input").cloned().unwrap_or(Value::Null),
-                )
-            }
+            _ => (
+                string(input, "tool_name").map(|tool| cursor_tool(&tool)),
+                input.get("tool_input").cloned().unwrap_or(Value::Null),
+            ),
         };
+        if let (Some(file), Some(fields)) = (cursor_file(&tool_input), tool_input.as_object_mut()) {
+            fields.insert("file_path".into(), json!(file));
+        }
         let root = input
             .get("workspace_roots")
             .and_then(Value::as_array)
             .and_then(|roots| roots.first())
             .and_then(Value::as_str)
             .map(str::to_string);
-        // Cursor's cwd is reported empty for shell calls, so it is not trusted
-        let cwd = string(input, "cwd").filter(|cwd| !cwd.is_empty());
+        let own = string(input, "conversation_id").or_else(|| string(input, "session_id"));
+        // a subagent is its parent's, as under Claude Code. Its start names
+        // both, and whatever it may later report as is remembered.
+        let agent = name
+            .filter(|name| name.starts_with("agent-"))
+            .and_then(|_| string(input, "subagent_id"));
+        let parent = agent
+            .as_ref()
+            .and_then(|_| filled(input, "parent_conversation_id"));
+        let id = parent.clone().or_else(|| own.clone());
+        let aliases = [agent.clone(), own.filter(|_| parent.is_some())]
+            .into_iter()
+            .flatten()
+            .filter(|alias| Some(alias) != id.as_ref())
+            .collect();
 
         Event {
             name: name.map(str::to_string),
-            id: string(input, "conversation_id").or_else(|| string(input, "session_id")),
             dir: env("CURSOR_PROJECT_DIR")
                 .or_else(|| env("CLAUDE_PROJECT_DIR"))
                 .or(root)
-                .or(cwd)
+                .or_else(|| filled(input, "cwd"))
                 .unwrap_or_else(here),
-            cwd: None,
-            agent: None,
+            cwd: cursor_cwd(input, tool.as_deref(), &tool_input),
+            call: string(input, "tool_use_id").or_else(|| string(input, "tool_call_id")),
+            id,
+            agent,
+            aliases,
             tool,
-            call: string(input, "tool_use_id"),
             input: tool_input,
         }
     }

@@ -19,13 +19,23 @@
     "postToolUse": [
       {
         "command": "heeded hook",
-        "matcher": "Write|Shell"
+        "matcher": "Write|Shell|StrReplace|Edit|MultiEdit|Delete|ApplyPatch|EditNotebook|Task"
       }
     ],
     "stop": [
       {
         "command": "heeded hook",
         "loop_limit": 5
+      }
+    ],
+    "subagentStart": [
+      {
+        "command": "heeded hook"
+      }
+    ],
+    "subagentStop": [
+      {
+        "command": "heeded hook"
       }
     ]
   }

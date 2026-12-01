@@ -10,13 +10,13 @@ use serde_json::{Value, json};
 
 use crate::clock::{iso, minute, now_ms};
 use crate::consts::{HANDOFF, JOURNAL, STREAM, STREAMS};
-use crate::git::{Tree, git, worktrees};
+use crate::git::{Tree, git, root_and_main, worktrees};
 use crate::journal::{Journal, since_handoff};
-use crate::notes::{place_of, slug};
+use crate::notes::{linked, place_of, slug};
 use crate::paths::within;
 use crate::session::OUTSIDE;
 use crate::settings::read_json;
-use crate::snapshot::{Snapshot, status_of};
+use crate::snapshot::{Snapshot, snapshot, status_of};
 
 /// How many file names a line lists before it counts the rest.
 const SHOWN: usize = 8;
@@ -52,6 +52,11 @@ Say what this stream is for, then start on it.
 ",
         minute(now_ms())
     )
+}
+
+/// Is the handoff still the blank a stream is opened with.
+pub fn untouched(handoff: &Path) -> bool {
+    last_of(handoff).starts_with("none yet")
 }
 
 fn create(file: &Path, text: &str) {
@@ -478,9 +483,11 @@ when the branches meet:"
     lines.join("\n")
 }
 
-/// Removes a stream's folder once its work is in the main checkout or its
-/// branch is gone. `Err` says why not.
-pub fn drop(main: &Path, name: &str) -> Result<PathBuf, String> {
+/// Removes a stream once its work is in the main checkout or its branch is
+/// gone: its worktree and branch, where git agrees they hold nothing more,
+/// then its folder. What was removed, or why not. `here` is where the
+/// command was run, which must not be the worktree it would take away.
+pub fn drop(main: &Path, name: &str, here: &Path) -> Result<Vec<String>, String> {
     let all = streams_of(main);
     let Some(stream) = all.iter().find(|stream| stream.name == slug(name)) else {
         return Err(format!(
@@ -503,9 +510,293 @@ checkout does not have. Merge its branch or delete it first.",
         .map(|base| base.join(STREAMS).join(&stream.name))
         .filter(|kept| kept.is_dir())
         .unwrap_or_else(|| stream.home.clone());
-    std::fs::remove_dir_all(&kept).map_err(|ex| format!("{}: {ex}", kept.display()))?;
+    let mut gone: Vec<String> = Vec::new();
 
-    Ok(kept)
+    if let Some(tree) = &stream.root {
+        if root_and_main(here).0 == *tree {
+            return Err(format!(
+                "This is the worktree \"{}\" would lose. Leave it first: run this from {}.",
+                stream.name,
+                main.display()
+            ));
+        }
+        let at = tree.display().to_string();
+        if git(main, &["worktree", "remove", &at]).is_none() {
+            return Err(format!(
+                "git would not remove the worktree {at}: it holds something not committed. \
+Nothing was removed."
+            ));
+        }
+        gone.push(at);
+    }
+    if let Some(branch) = stream.branch.as_ref().filter(|_| !stream.gone)
+        && git(main, &["branch", "-d", branch]).is_some()
+    {
+        gone.push(format!("branch {branch}"));
+    }
+    if kept.is_dir() {
+        std::fs::remove_dir_all(&kept).map_err(|ex| format!("{}: {ex}", kept.display()))?;
+        gone.push(kept.display().to_string());
+    }
+
+    Ok(gone)
+}
+
+// passes: a session is kept in the checkout it was first seen in, and a
+// `cd` does not move it. A pass, left in the repo's shared git folder by
+// the command that set up the move, lets the next session seen there
+// through. It is named for the worktree's own git folder, and soon stale.
+
+const PASS_TTL: u64 = 10 * 60 * 1000;
+pub const ENTER: &str = "enter";
+pub const LEAVE: &str = "leave";
+
+fn pass_file(common: &Path, kind: &str, own: &Path) -> Option<PathBuf> {
+    let id = own.file_name()?.to_string_lossy().into_owned();
+
+    Some(common.join("heeded").join(format!("{kind}-{id}")))
+}
+
+// `was` is how the checkout looked when the pass was left, so that what
+// the session does on its way in is counted as its own
+fn leave_pass(tree: &Path, kind: &str, was: Option<&Snapshot>) {
+    let Some(file) = linked(tree).and_then(|(own, common)| pass_file(&common, kind, &own)) else {
+        return;
+    };
+    if let Some(dir) = file.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(file, json!({ "at": now_ms(), "was": was }).to_string());
+}
+
+/// Takes the pass of `kind` for the linked worktree at `tree`, if a fresh
+/// one is there, and gives what it holds. A pass is used once.
+pub fn take_pass(tree: &Path, kind: &str) -> Option<Option<Snapshot>> {
+    let file = linked(tree).and_then(|(own, common)| pass_file(&common, kind, &own))?;
+    let text = std::fs::read_to_string(&file).ok()?;
+    let _ = std::fs::remove_file(&file);
+    let pass: Value = serde_json::from_str(&text).ok()?;
+    let fresh = pass["at"]
+        .as_u64()
+        .is_some_and(|at| now_ms() < at + PASS_TTL);
+
+    fresh.then(|| serde_json::from_value(pass["was"].clone()).ok())
+}
+
+// git stops seeing the folder heeded keeps worktrees in, in this clone:
+// left visible, a plain `git add -A` stages each one as a repo in a repo
+fn hide_worktrees(main: &Path, folder: &str) {
+    let inside = format!("{folder}/x");
+    if git(main, &["check-ignore", "-q", &inside]).is_some() {
+        return;
+    }
+    let Some(found) = git(main, &["rev-parse", "--git-path", "info/exclude"]) else {
+        return;
+    };
+    let file = crate::paths::resolve(main, found.trim());
+    if let Some(dir) = file.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let opened = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(file);
+    if let Ok(mut out) = opened {
+        let _ = writeln!(out, "/{folder}/");
+    }
+}
+
+/// The folder under the main checkout that streams' worktrees are made
+/// in: the owner's `streams.worktrees`, else the one Claude Code keeps its
+/// own in when it is Claude Code running the command, else one no harness
+/// owns. Inside the repo either way, so that a session whose harness
+/// confines it to the project can work there.
+pub fn worktrees_folder(said: &str, claude: bool) -> String {
+    let said = said.trim().trim_matches(['/', '\\']);
+
+    match (said.is_empty(), claude) {
+        (false, _) => said.replace('\\', "/"),
+        (true, true) => ".claude/worktrees".to_string(),
+        (true, false) => ".worktrees".to_string(),
+    }
+}
+
+/// Makes a stream ready to work in: a worktree on `branch` in `folder`
+/// under the main checkout, made from where the main checkout stands, or
+/// the one the branch already has. Its handoff is written if it has none, and a pass
+/// is left so that the session that asked can move into it. The worktree.
+pub fn start(main: &Path, branch: &str, folder: &str) -> Result<PathBuf, String> {
+    let named = git(main, &["check-ref-format", "--branch", branch]).is_some();
+    if !named || branch.starts_with('-') {
+        return Err(format!("\"{branch}\" is not a name a branch can have."));
+    }
+
+    let trees = worktrees(main);
+    let on = |tree: &&Tree| tree.branch.as_deref() == Some(branch);
+    if trees.first().is_some_and(|trunk| on(&trunk)) {
+        return Err(format!(
+            "The main checkout is on {branch}. A stream needs a branch of its own."
+        ));
+    }
+
+    let tree = match trees.iter().find(on) {
+        Some(tree) => tree.root.clone(),
+        None => {
+            let inside = Path::new(folder);
+            if inside.is_absolute() || folder.split('/').any(|part| part == "..") {
+                return Err(format!(
+                    "streams.worktrees must be a folder inside the repo, not \"{folder}\"."
+                ));
+            }
+            let made_in = main.join(inside).join(slug(branch));
+            if made_in.exists() {
+                return Err(format!("{} is in the way.", made_in.display()));
+            }
+            let at = made_in.display().to_string();
+            let has = git(
+                main,
+                &[
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    &format!("refs/heads/{branch}"),
+                ],
+            )
+            .is_some();
+            let made = if has {
+                git(main, &["worktree", "add", &at, branch])
+            } else {
+                git(main, &["worktree", "add", "-b", branch, &at])
+            };
+            if made.is_none() {
+                return Err(format!(
+                    "git would not make a worktree for {branch} at {at}."
+                ));
+            }
+            hide_worktrees(main, folder);
+
+            root_and_main(&made_in).0
+        }
+    };
+
+    let place = place_of(&tree, Some(main), Some(branch))?;
+    let gated = place
+        .base
+        .as_ref()
+        .is_some_and(|base| base.join(HANDOFF).is_file());
+    if let Some(home) = place.home.filter(|_| gated) {
+        let head = status_of(&tree).map(|status| status.head);
+        open(
+            &home.join(HANDOFF),
+            &slug(branch),
+            Some(branch),
+            head.as_deref(),
+        );
+    }
+    leave_pass(&tree, ENTER, snapshot(&tree, None).ok().as_ref());
+
+    Ok(tree)
+}
+
+/// What landing did, for the command to say.
+pub struct Landed {
+    pub name: String,
+    pub branch: String,
+    pub onto: String,
+    /// The command was run in the stream's own worktree, so the session
+    /// has yet to leave it.
+    pub inside: bool,
+}
+
+/// Brings a finished stream's branch into the main checkout's, by fast
+/// forward only: a stream that has fallen behind merges the main branch in
+/// first, in its own worktree, where the session that knows the work can
+/// settle a conflict and run the oracle. `here` is the checkout the
+/// command was run in; `name` is needed from the main checkout.
+pub fn land(main: &Path, here: &Path, name: Option<&str>) -> Result<Landed, String> {
+    let all = streams_of(main);
+    let trees = worktrees(main);
+    let wanted = name.map(slug);
+    let found = all.iter().find(|stream| match &wanted {
+        Some(name) => stream.name == *name,
+        None => stream.root.as_deref() == Some(here),
+    });
+    let Some(stream) = found else {
+        return Err(match name {
+            Some(name) => format!("No stream \"{name}\". `heeded streams` lists them."),
+            None => "This checkout is not a stream. From the main checkout, name one: \
+heeded stream land <name>"
+                .to_string(),
+        });
+    };
+    let (Some(tree), Some(branch)) = (&stream.root, &stream.branch) else {
+        return Err(format!(
+            "Stream \"{}\" has no worktree on a branch to land.",
+            stream.name
+        ));
+    };
+    let Some(trunk) = trees.first() else {
+        return Err("No main checkout found.".to_string());
+    };
+    let Some(onto) = &trunk.branch else {
+        return Err(
+            "The main checkout is on no branch, so there is nothing to land on.".to_string(),
+        );
+    };
+
+    let loose = dirty(tree, &stream.home);
+    if !loose.is_empty() {
+        return Err(format!(
+            "Stream \"{}\" has work that is not committed: {}. Commit it or put it aside first.",
+            stream.name,
+            some(&loose)
+        ));
+    }
+    if stream.owed > 0 {
+        return Err(format!(
+            "Stream \"{}\" has {} since its handoff was written. Write {} first, with the \
+heeded:handoff skill, so that what it leaves open can be carried over.",
+            stream.name,
+            count(stream.owed, "move"),
+            stream.home.join(HANDOFF).display()
+        ));
+    }
+
+    let tip = trees
+        .iter()
+        .find(|other| other.root == *tree)
+        .map_or_else(String::new, |tree| tree.head.clone());
+    let within =
+        |old: &str, new: &str| git(main, &["merge-base", "--is-ancestor", old, new]).is_some();
+    if !within(&tip, &trunk.head) {
+        if !within(&trunk.head, &tip) {
+            return Err(format!(
+                "{onto} has moved on since \"{}\" last had it. In {}: `git merge {onto}`, settle \
+any conflict, run the oracle, write the handoff, then land again.",
+                stream.name,
+                tree.display()
+            ));
+        }
+        if git(main, &["merge", "--ff-only", branch]).is_none() {
+            return Err(format!(
+                "git would not fast-forward {onto} in {}: something not committed there is \
+in the way.",
+                main.display()
+            ));
+        }
+    }
+
+    let inside = here == tree;
+    if inside {
+        leave_pass(tree, LEAVE, None);
+    }
+
+    Ok(Landed {
+        name: stream.name.clone(),
+        branch: branch.clone(),
+        onto: onto.clone(),
+        inside,
+    })
 }
 
 #[cfg(test)]

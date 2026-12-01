@@ -7,8 +7,11 @@ use serde_json::{Map, Value, json};
 
 use crate::clock::{iso, now_ms};
 use crate::consts::{JOURNAL_MAX, MAX_BLOCKS};
+use crate::git::root_and_main;
 use crate::harness::{Event, Outcome};
 use crate::journal::{Journal, unhanded};
+use crate::notes::checkout_top;
+use crate::paths::clean;
 use crate::presence::{Calls, Other, Presence};
 use crate::session::{
     Entry, OUTSIDE, State, UNTRACKED, decide, directives_note, leftover_note, live, notes_note,
@@ -215,7 +218,13 @@ impl Turn<'_> {
     // was an edit of it (`wrote`): the work is taken on, the write is not.
     fn tool(&self, call: &str, mv: Entry, wrote: bool) -> State {
         let mut state = self.load();
-        match self.calls.end(call) {
+        // a mark from before the session moved to this checkout is of the
+        // one it left, and no measure of what the call did here
+        let marked = self
+            .calls
+            .end(call)
+            .filter(|before| before.root == self.now.root);
+        match marked {
             Some(before) => state.last = before,
             None if !self.others.is_empty() && !wrote => {
                 state.last.handoff = self.now.handoff.clone();
@@ -226,12 +235,13 @@ impl Turn<'_> {
         self.settle(state, mv)
     }
 
-    fn stop(&self) -> Outcome {
+    // what the turn's end finds changed is settled; nothing is asked
+    fn end(&self) -> State {
         let state = self.load();
         // every call that began has ended, so with another session at
         // work here what changed since the last one is not this session's
         let done = self.calls.clear();
-        let state = if self.others.is_empty() {
+        let state: State = if self.others.is_empty() {
             self.settle(state, plain(UNTRACKED))
         } else if done {
             self.adopt(state)
@@ -242,6 +252,12 @@ impl Turn<'_> {
             state.last.handoff = self.now.handoff.clone();
             self.settle(state, plain(UNTRACKED))
         };
+
+        state
+    }
+
+    fn stop(&self) -> Outcome {
+        let state = self.end();
         let (block, why) = decide(&state, &self.now, live(&state.agents, now_ms() as f64));
 
         if !block {
@@ -310,6 +326,53 @@ fn checkout_for(saved: Option<&State>, event: &Event) -> Option<String> {
     checkout_of(Path::new(&event.dir), event.cwd.as_deref()).map(|side| side.display().to_string())
 }
 
+/// A session changing checkout on a pass.
+enum Move {
+    /// Into a stream's worktree, from the main checkout, with how the
+    /// worktree looked when it was made ready.
+    In(Option<Box<Snapshot>>),
+    /// Back to the main checkout, having landed the stream it names.
+    Out(String),
+}
+
+// a session is kept where it was first seen, and a `cd` does not move it.
+// The exception is a pass: `heeded stream start` leaves one for the
+// worktree it made ready, and `heeded stream land` one for the worktree
+// it was run in. The session next seen there (or back in the main
+// checkout) takes it and moves. Found without git: this runs every event.
+fn passing(saved: &State, event: &Event) -> Option<(Option<String>, Move)> {
+    if event.agent.is_some() {
+        return None;
+    }
+    let at = event
+        .cwd
+        .as_deref()
+        .and_then(|cwd| checkout_top(&clean(Path::new(cwd))));
+
+    match (&saved.checkout, at) {
+        (None, Some((top, true))) => {
+            let was = streams::take_pass(&top, streams::ENTER)?;
+            let tree = root_and_main(&top).0;
+            Some((
+                Some(tree.display().to_string()),
+                Move::In(was.map(Box::new)),
+            ))
+        }
+        // back in the main checkout, or under a harness that does not say
+        // where a session is (Cursor): the pass alone says it has landed.
+        // Only a session the harness keeps in the main checkout can go
+        // back to it: one started in the worktree has nowhere to follow.
+        (Some(tree), None | Some((_, false))) => {
+            let home = checkout_top(Path::new(&event.dir)).is_some_and(|(_, linked)| !linked);
+            let name = saved.last.stream.clone().unwrap_or_default();
+
+            (home && streams::take_pass(Path::new(tree), streams::LEAVE).is_some())
+                .then_some((None, Move::Out(name)))
+        }
+        _ => None,
+    }
+}
+
 // a stream nobody has handed off in gets a blank handoff, so that it is
 // gated from its first move. Never for one this session has seen with a
 // handoff: deleting that must not be a way past the gate.
@@ -350,11 +413,52 @@ pub fn before(store: &Store, event: &Event) {
 
 pub fn handle(store: &Store, home: &Path, event: &Event) -> Result<Outcome, String> {
     let id = event.id.clone().unwrap_or_else(|| "undefined".to_string());
-    let saved = saved(store, &id);
-    let checkout = checkout_for(saved.as_ref(), event);
+    let mut saved = saved(store, &id);
+    let passed = saved.as_ref().and_then(|state| passing(state, event));
+    let checkout = match &passed {
+        Some((to, _)) => to.clone(),
+        None => checkout_for(saved.as_ref(), event),
+    };
     let dir = checkout.as_deref().unwrap_or(&event.dir);
     let mut now = snapshot(Path::new(dir), event.cwd.as_deref())?;
     let fresh = opened(saved.as_ref(), event, &mut now);
+    let journal = Journal::new(now.journal.as_ref().map(PathBuf::from));
+    // the session starts over where it has moved to: nothing that changed
+    // there before it was let in is its work, and what it did on the way
+    // in is. What it owed, it still owes. Back in the main checkout it
+    // owes the project's handoff for the landing.
+    if let (Some((to, how)), Some(state)) = (&passed, saved.as_mut()) {
+        state.checkout = to.clone();
+        state.last = now.clone();
+        state.stamped = now.handoff.is_some();
+        match how {
+            Move::In(was) => {
+                if let Some(was) = was.as_deref().filter(|was| was.root == now.root) {
+                    state.last = was.clone();
+                }
+                if let Some(main) = &now.main {
+                    let side = project_side(Path::new(main));
+                    state.sides.insert(side.root, side.tree);
+                }
+            }
+            Move::Out(name) => {
+                let landed = Entry {
+                    tool: "Bash".to_string(),
+                    what: format!("Land stream {name}"),
+                    ..Entry::default()
+                };
+                let mut line = Map::new();
+                line.insert("ts".into(), json!(iso(now_ms())));
+                line.insert("session".into(), json!(id));
+                if let Ok(Value::Object(fields)) = serde_json::to_value(&landed) {
+                    line.extend(fields);
+                }
+                journal.append(&Value::Object(line));
+                state.pending.push(landed);
+            }
+        }
+        store.save(&id, &serde_json::to_value(&*state).unwrap_or(Value::Null));
+    }
     let presence = Presence::new(store.dir(), &now.root);
     let turn = Turn {
         store,
@@ -366,7 +470,7 @@ pub fn handle(store: &Store, home: &Path, event: &Event) -> Result<Outcome, Stri
         saved,
         fresh,
         session: event.id.clone(),
-        journal: Journal::new(now.journal.as_ref().map(PathBuf::from)),
+        journal,
         now,
     };
     let agent = event.agent.as_deref().unwrap_or("undefined");
@@ -394,12 +498,19 @@ pub fn handle(store: &Store, home: &Path, event: &Event) -> Result<Outcome, Stri
         Some("agent-start") => turn.agent(agent, true),
         Some("agent-stop") => turn.agent(agent, false),
         Some("stop") => turn.stop(),
+        // a turn cut short or failed: what it owes stays owed, and is
+        // asked for when a turn next ends of its own accord
+        Some("pause") => {
+            turn.end();
+            Outcome::default()
+        }
         _ => Outcome::default(),
     };
 
     // in a turn from its prompt until a stop that is let through
     if turn.now.notes.is_some() {
-        let resting = name == Some("start") || (name == Some("stop") && outcome.refusal.is_none());
+        let let_go = name == Some("stop") && outcome.refusal.is_none();
+        let resting = let_go || matches!(name, Some("start" | "pause"));
         presence.mark(&turn.id, now_ms(), resting);
     }
 

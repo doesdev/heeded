@@ -14,8 +14,10 @@ use crate::notes::{notes_of, place_of};
 use crate::paths::{resolve, within};
 use crate::rework::{CLASSES, OUTCOMES, check_rework};
 use crate::scaffold::{described, scaffold};
-use crate::session::listed_values;
-use crate::settings::{defaults, directives_of, oracle_of, read_json, settings_for, user_settings};
+use crate::session::{listed_values, stream_note};
+use crate::settings::{
+    defaults, directives_of, get_str, oracle_of, read_json, settings_for, user_settings,
+};
 use crate::snapshot::{Snapshot, snapshot};
 use crate::streams;
 use crate::update::update;
@@ -28,6 +30,7 @@ Usage: heeded <command> [dir] [options]
   init     stamp a repo
   moves    what changed since the last handoff
   streams  the lines of work under way, one per worktree
+  stream   start a stream in a worktree, or land a finished one
   decision start the next decision record
   retro    log how a finished task turned out
   config   step through your settings, global or for this repo
@@ -77,9 +80,33 @@ fn help_for(topic: &str) -> Option<String> {
   since, and the files it changed that the main checkout does not
   have. Then the files changed in more than one place.
 
-  --drop removes a stream's folder once its branch is merged into the
-  main checkout's or is gone. Carry what its handoff leaves open into
-  the project's handoff first."
+  --drop removes a stream once its branch is merged into the main
+  checkout's or is gone: its worktree and its branch, where git agrees
+  they hold nothing more, then its folder. Carry what its handoff
+  leaves open into the project's handoff first."
+            .to_string(),
+        "stream" => "heeded stream start <branch>
+heeded stream land [name]
+
+  The two ends of a stream's life, for a session to run.
+
+  start makes a worktree on <branch> under the main checkout, from
+  where the main checkout stands, or finds the one the branch has. The
+  folder is streams.worktrees if you set it, .claude/worktrees when
+  Claude Code runs the command, and .worktrees otherwise; heeded hides
+  it from this clone's git. It writes the
+  stream's blank handoff and says what a session in it is told. A
+  session that then moves into the worktree is that stream's from its
+  next move, whatever checkout it started in.
+
+  land brings a finished stream's branch into the main checkout's, by
+  fast forward only. It refuses while the stream has work not
+  committed, moves since its handoff, or a main branch that has moved
+  on: merge that in from the worktree first. Run it in the stream's
+  worktree, or from the main checkout with the stream's name. It goes
+  by permission.commit. A session that ran it in the worktree and then
+  returns to the main checkout is the project's again, and owes the
+  project's handoff for the landing."
             .to_string(),
         "decision" => "heeded decision <title>
 
@@ -264,8 +291,9 @@ fn board(root: &Path, args: &Args) -> Result<(), String> {
     let main = main_of(root)?;
 
     if let Some(name) = args.value("drop") {
-        let gone = streams::drop(&main, name)?;
-        println!("removed {}", gone.display());
+        for gone in streams::drop(&main, name, root)? {
+            println!("removed {gone}");
+        }
         return Ok(());
     }
 
@@ -276,6 +304,68 @@ fn board(root: &Path, args: &Args) -> Result<(), String> {
     println!("{}", streams::board(&main));
 
     Ok(())
+}
+
+// `heeded stream start <branch>` and `heeded stream land [name]`: the two
+// ends of a stream's life, for a session that sets one up or finishes it
+fn stream(root: &Path, args: &Args) -> Result<(), String> {
+    let main = main_of(root)?;
+    let word = |at: usize| args.positionals.get(at).map(String::as_str);
+
+    match (word(1), word(2)) {
+        (Some("start"), Some(branch)) => {
+            let held = stamped(root)?
+                .stamp
+                .map_or_else(|| main.clone(), PathBuf::from);
+            let said = settings_for(&held, &home_dir());
+            let claude = std::env::var_os("CLAUDECODE").is_some_and(|set| !set.is_empty());
+            let folder = streams::worktrees_folder(get_str(&said, "streams", "worktrees"), claude);
+            let tree = streams::start(&main, branch, &folder)?;
+            let now = stamped(&tree)?;
+            let stamp = now.stamp.as_deref().unwrap_or(&now.root);
+            let settings = settings_for(Path::new(stamp), &home_dir());
+            let fresh = now
+                .file
+                .as_deref()
+                .is_some_and(|file| streams::untouched(Path::new(file)));
+
+            println!("Worktree: {}", tree.display());
+            println!("{}", stream_note(&now, fresh, oracle_of(&settings)));
+            println!(
+                "Next: move this session into the worktree. With an EnterWorktree tool, give \
+it that path. With none, work there directly: run each command with that folder as its \
+working directory, and read and edit files by their paths inside it. From its next move \
+there this is the stream's session, and it is that handoff it cannot stop without. Then \
+start on the task."
+            );
+            Ok(())
+        }
+        (Some("land"), name) => {
+            let done = streams::land(&main, root, name)?;
+            let leave = if done.inside {
+                format!(
+                    "\n- Leave the worktree: the ExitWorktree tool with action \"keep\" if you \
+have it; if not, do what follows from {}.",
+                    main.display()
+                )
+            } else {
+                String::new()
+            };
+
+            println!(
+                "Landed: {} is in {} in {}.\nNext, in this order:{leave}\n\
+- Write the project's handoff with the heeded:handoff skill. `heeded moves` names this \
+stream's handoff: carry over what it leaves open.\n\
+- `heeded streams --drop {}` removes the stream's worktree, its branch and its folder.",
+                done.branch,
+                done.onto,
+                main.display(),
+                done.name
+            );
+            Ok(())
+        }
+        _ => Err(help_for("stream").unwrap_or_default()),
+    }
 }
 
 // decision
@@ -594,7 +684,7 @@ pub fn run(argv: &[String]) -> Result<(), String> {
     }
     if !matches!(
         name,
-        "init" | "moves" | "streams" | "decision" | "retro" | "config"
+        "init" | "moves" | "streams" | "stream" | "decision" | "retro" | "config"
     ) {
         return Err(unknown(name));
     }
@@ -603,14 +693,20 @@ pub fn run(argv: &[String]) -> Result<(), String> {
     }
 
     let here = std::env::current_dir().unwrap_or_default();
-    // a decision's argument is its title, and it is filed where you are
-    let dir = if name == "decision" { None } else { arg };
+    // a decision's argument is its title, a stream's is what to do: both
+    // are about the checkout you are in
+    let dir = if matches!(name, "decision" | "stream") {
+        None
+    } else {
+        arg
+    };
     let root = root_of(&resolve(&here, dir.unwrap_or(".")));
 
     match name {
         "init" => init(&root, &args),
         "moves" => moves(&root),
         "streams" => board(&root, &args),
+        "stream" => stream(&root, &args),
         "decision" => decision(&root, arg.unwrap_or_default()),
         "retro" => retro(&root, &args),
         _ => config(&root, &args),

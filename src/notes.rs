@@ -71,13 +71,37 @@ pub fn apart_of(root: &Path) -> Option<PathBuf> {
         .filter(|private| *private != notes)
 }
 
-// the main checkout a linked worktree belongs to, read from its `.git`
-// file and the `commondir` beside what that names, without starting git
-fn main_of(top: &Path) -> Option<PathBuf> {
+/// A linked worktree's own git folder and the one its repo shares, read
+/// from its `.git` file and the `commondir` beside what that names,
+/// without starting git. `None` for anything else.
+pub fn linked(top: &Path) -> Option<(PathBuf, PathBuf)> {
     let text = std::fs::read_to_string(top.join(".git")).ok()?;
     let own = resolve(top, text.trim().strip_prefix("gitdir:")?.trim());
     let shared = std::fs::read_to_string(own.join("commondir")).ok()?;
     let common = resolve(&own, shared.trim());
+
+    Some((own, common))
+}
+
+/// The checkout `dir` is in, and whether it is a linked worktree: the
+/// nearest folder at or above it that holds a `.git`. No git.
+pub fn checkout_top(dir: &Path) -> Option<(PathBuf, bool)> {
+    clean(dir).ancestors().find_map(|at| {
+        let own = at.join(".git");
+
+        if own.is_file() {
+            Some((at.to_path_buf(), true))
+        } else if own.is_dir() {
+            Some((at.to_path_buf(), false))
+        } else {
+            None
+        }
+    })
+}
+
+// the main checkout a linked worktree belongs to
+fn main_of(top: &Path) -> Option<PathBuf> {
+    let (_, common) = linked(top)?;
 
     if common.file_name()? != ".git" {
         return None;

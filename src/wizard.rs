@@ -434,6 +434,8 @@ mod tests {
                 "permission": { "commit": "allow", "push": "ask" },
                 "identity": { "name": "A C", "email": "", "attribution": "forbidden" },
                 "checks": { "oracle": "just check", "changelog": true, "quiet": ["e2e/", "xtask/"] },
+                "streams": { "worktrees": "" },
+                "debug": { "trace": "" },
                 "directives": { "voice": "Short.", "style": { "file": "style.md" } },
                 "extra": 1
             })

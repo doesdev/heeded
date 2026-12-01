@@ -169,7 +169,9 @@ fn both_plugins_are_the_crates_version_and_call_the_binary() {
             "sessionStart",
             "beforeSubmitPrompt",
             "postToolUse",
-            "stop"
+            "stop",
+            "subagentStart",
+            "subagentStop"
         ]
     );
     for hook in hooks.values().flat_map(|all| all.as_array().unwrap()) {
@@ -184,6 +186,8 @@ fn every_skill_runs_the_binary_by_name() {
         ("init", "heeded init"),
         ("handoff", "heeded moves"),
         ("retro", "heeded retro"),
+        ("stream", "heeded stream start"),
+        ("land", "heeded stream land"),
     ] {
         let skill = read(&Path::new("skills").join(name).join("SKILL.md")).replace("\r\n", "\n");
 

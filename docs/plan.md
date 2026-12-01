@@ -1,6 +1,6 @@
 # Plan: heeded as a portable workflow plugin
 
-Last updated: 2026-12-01T14:38Z
+Last updated: 2026-12-01T15:51Z
 
 ## Why this repo, why now
 
@@ -206,6 +206,12 @@ One record each in `docs/decisions/`:
 36. 0036: a marker says what heeded is and that it is never
     installed from a registry; the guard refuses a fetch of the
     npm package that shares its name.
+37. 0037: `heeded stream start` and `land`, and the skills
+    `/heeded:stream` and `/heeded:land`; a session moves into a
+    stream and back on a pass; `--drop` clears the worktree
+    and branch too.
+38. 0038: the Cursor adapter corrected against open-source
+    plugins that run there; `streams.worktrees`; `debug.trace`.
 
 ## Constraints added on 2026-10-09
 
@@ -320,6 +326,16 @@ machine before trusting it:
   and is refused at stop against its own handoff
 - two sessions in the main checkout: the reader is not refused,
   and each writer still is
+- `/heeded:stream` from a session in the main checkout:
+  `EnterWorktree` accepts the folder, the session is refused at
+  stop against the stream's handoff, and `/heeded:land` brings
+  it back owing the project's (0037)
+
+Open, and Andrew's to settle: with hidden or private notes
+`plan.md` is one copy in the main checkout, and every stream
+writes it. The later write wins. The README says so and nothing
+guards it. The candidates are a rule that only the main
+checkout writes the plan, or a plan per stream.
 
 ## Next session
 
@@ -344,6 +360,16 @@ machine before trusting it:
    left it unbuilt).
 
 ## On the work machine (Cursor)
+
+As of 0038 the adapter is corrected from other plugins' captured
+payloads, not from a run. The quickest check: set `debug.trace`
+in `~/.heeded/config.json`, work a few minutes in a stamped repo
+(an edit, a shell command, a subagent, a turn cut short, a stop),
+and read the trace against `src/harness.rs`. Three things it
+settles that nothing else has: which `conversation_id` a
+subagent's tool events carry, what `workspace_roots` is under
+`/worktree`, and whether the Claude Code plugin's hooks fire as
+well. What follows was written before 0038.
 
 Before trusting any adapter code: with the Claude plugin
 installed and Cursor's third-party import on, see what

@@ -280,6 +280,8 @@ fn settings_layer_the_repo_over_the_user_over_the_defaults() {
             "permission": { "commit": "ask", "push": "allow" },
             "identity": { "name": "", "email": "a@c.dev", "attribution": "any" },
             "checks": { "oracle": "npm run check", "changelog": false, "quiet": [] },
+            "streams": { "worktrees": "" },
+            "debug": { "trace": "" },
             "directives": {}
         })
     );
@@ -374,6 +376,7 @@ fn the_claude_adapter_turns_its_hook_input_into_a_common_event() {
                 agent: None,
                 tool: Some("Edit".into()),
                 call: Some("t1".into()),
+                aliases: vec![],
                 input: json!({ "a": 1 }),
             },
             "{name}"
@@ -406,6 +409,112 @@ fn the_claude_adapter_turns_its_hook_input_into_a_common_event() {
     assert_eq!(
         serde_json::from_str::<Value>(&notice).unwrap(),
         json!({ "systemMessage": "gave up" })
+    );
+}
+
+// the shapes here are the ones open-source plugins captured from real
+// Cursor sessions (decision 0038), not Cursor's documentation
+#[test]
+fn the_cursor_adapter_reads_what_real_sessions_send() {
+    // an absolute path as this platform writes one, as Cursor sends them
+    let ws = Path::new(if cfg!(windows) { "C:\\ws" } else { "/ws" });
+    let said = |path: &Path| path.display().to_string();
+    let src = ws.join(".worktrees").join("x").join("src");
+    let common = json!({
+        "conversation_id": "conv", "generation_id": "gen", "model": "default",
+        "cursor_version": "2026.02.13-41ac335", "workspace_roots": [said(ws)],
+        "user_email": "a@b.c", "transcript_path": null
+    });
+    let sent = |extra: Value| {
+        let mut given = common.clone();
+        given
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        Cursor.parse(&given, &env(&[]))
+    };
+
+    // a file tool names its file as `path` or `file_path`; an edit is
+    // StrReplace; where it happened is the file's folder
+    let edit = sent(json!({
+        "hook_event_name": "postToolUse", "tool_name": "StrReplace",
+        "tool_input": { "path": said(&src.join("a.rs")), "old_string": "a", "new_string": "b" },
+        "tool_use_id": "call_1\nctc_1"
+    }));
+    assert_eq!(edit.tool.as_deref(), Some("Edit"));
+    assert_eq!(edit.input["file_path"], json!(said(&src.join("a.rs"))));
+    assert_eq!(edit.cwd, Some(said(&src)));
+    assert_eq!(edit.call.as_deref(), Some("call_1\nctc_1"));
+    assert_eq!(edit.dir, said(ws));
+    let write = sent(json!({
+        "hook_event_name": "postToolUse", "tool_name": "Write",
+        "tool_input": { "file_path": said(&ws.join("a.rs")), "content": "x" }
+    }));
+    assert_eq!(write.tool.as_deref(), Some("Write"));
+    assert_eq!(write.cwd, Some(said(ws)));
+    // a path that is not absolute says nothing of where
+    let loose = sent(json!({
+        "hook_event_name": "postToolUse", "tool_name": "Write",
+        "tool_input": { "file_path": "src/a.rs" }
+    }));
+    assert_eq!(loose.cwd, None);
+
+    // a shell call has a description, and says where it ran only if told to
+    let shell = sent(json!({
+        "hook_event_name": "postToolUse", "tool_name": "Shell",
+        "tool_input": { "command": "cargo test", "description": "Run the tests",
+            "working_directory": said(src.parent().unwrap()) }
+    }));
+    assert_eq!(shell.tool.as_deref(), Some("Bash"));
+    assert_eq!(shell.input["description"], json!("Run the tests"));
+    assert_eq!(shell.cwd, Some(said(src.parent().unwrap())));
+    let bare = sent(json!({
+        "hook_event_name": "beforeShellExecution", "command": "git commit -m x", "cwd": ""
+    }));
+    assert_eq!(bare.name.as_deref(), Some("pre"));
+    assert_eq!(bare.cwd, None);
+
+    // no event says where the session is
+    for name in ["sessionStart", "beforeSubmitPrompt", "stop"] {
+        assert_eq!(sent(json!({ "hook_event_name": name })).cwd, None, "{name}");
+    }
+
+    // a turn cut short or failed is not answered with a follow-up
+    for (status, name) in [
+        ("completed", "stop"),
+        ("aborted", "pause"),
+        ("error", "pause"),
+    ] {
+        let event = sent(json!({ "hook_event_name": "stop", "status": status, "loop_count": 0 }));
+        assert_eq!(event.name.as_deref(), Some(name), "{status}");
+    }
+    let event = Event {
+        name: Some("pause".into()),
+        ..Event::default()
+    };
+    let refused = Outcome {
+        refusal: Some("no".into()),
+        ..Outcome::default()
+    };
+    assert_eq!(Cursor.emit(&event, &refused).stdout.as_deref(), Some("{}"));
+
+    // a subagent is its parent's, whichever id its start is sent under
+    let own = sent(json!({
+        "hook_event_name": "subagentStart", "subagent_id": "sub", "subagent_type": "generalPurpose",
+        "parent_conversation_id": "conv", "conversation_id": "sub-conv", "task": "t"
+    }));
+    assert_eq!(own.name.as_deref(), Some("agent-start"));
+    assert_eq!(own.id.as_deref(), Some("conv"));
+    assert_eq!(own.agent.as_deref(), Some("sub"));
+    assert_eq!(own.aliases, vec!["sub".to_string(), "sub-conv".to_string()]);
+    let parents = sent(json!({ "hook_event_name": "subagentStop", "subagent_id": "sub" }));
+    assert_eq!(parents.name.as_deref(), Some("agent-stop"));
+    assert_eq!(parents.id.as_deref(), Some("conv"));
+    assert_eq!(parents.aliases, vec!["sub".to_string()]);
+    assert!(
+        sent(json!({ "hook_event_name": "postToolUse" }))
+            .aliases
+            .is_empty()
     );
 }
 
