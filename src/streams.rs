@@ -109,6 +109,14 @@ pub struct Stream {
     /// Its branch is merged into the main checkout's, or no longer exists.
     pub landed: bool,
     pub gone: bool,
+    /// It was closed without merging: its owner is done with it. `shut`
+    /// is where its branch stood then, and `discard` that the owner said
+    /// what it held could be thrown away.
+    pub closed: bool,
+    pub discard: bool,
+    pub shut: Option<String>,
+    /// Nobody has handed off in it, so there is nothing to carry over.
+    pub blank: bool,
 }
 
 fn names(listed: Option<String>) -> Vec<String> {
@@ -200,6 +208,10 @@ fn stream_at(
             .map(|ts| format!("{}Z", &ts[..ts.len().min(16)])),
         landed: into && own.is_empty() && tip != began,
         gone: tip.is_none(),
+        closed: facts["closed"].is_string(),
+        discard: facts["discard"].as_bool() == Some(true),
+        shut: facts["tip"].as_str().map(str::to_string),
+        blank: untouched(&home.join(HANDOFF)),
         files: merged(ahead, own),
         behind,
         root: tree.map(|tree| tree.root.clone()),
@@ -289,9 +301,17 @@ fn fold(stream: &Stream, main: &Path) -> String {
         .unwrap_or_else(|| stream.home.clone());
     let why = if stream.landed {
         "its branch is merged into the main checkout's"
+    } else if stream.closed {
+        "it was closed without merging"
     } else {
         "its branch is gone"
     };
+    if stream.blank {
+        return format!(
+            "`{}`: {why}, and nothing was handed off in it. Run `heeded streams --drop {}`.",
+            stream.name, stream.name
+        );
+    }
 
     format!(
         "`{}`: {why}. Read {}, carry what is still open into the project's handoff, then \
@@ -303,7 +323,7 @@ run `heeded streams --drop {}`.",
 }
 
 fn over(stream: &Stream) -> bool {
-    stream.landed || (stream.gone && stream.root.is_none())
+    stream.landed || stream.closed || (stream.gone && stream.root.is_none())
 }
 
 /// The streams whose work is done with, for the main checkout to fold in.
@@ -483,33 +503,12 @@ when the branches meet:"
     lines.join("\n")
 }
 
-/// Removes a stream once its work is in the main checkout or its branch is
-/// gone: its worktree and branch, where git agrees they hold nothing more,
-/// then its folder. What was removed, or why not. `here` is where the
-/// command was run, which must not be the worktree it would take away.
-pub fn drop(main: &Path, name: &str, here: &Path) -> Result<Vec<String>, String> {
-    let all = streams_of(main);
-    let Some(stream) = all.iter().find(|stream| stream.name == slug(name)) else {
-        return Err(format!(
-            "No stream \"{name}\". `heeded streams` lists them."
-        ));
-    };
-    if !over(stream) {
-        return Err(format!(
-            "Stream \"{}\" is not done with: {}, with {} changed that the main \
-checkout does not have. Merge its branch or delete it first.",
-            stream.name,
-            whereabouts(stream),
-            count(stream.files.len(), "file")
-        ));
-    }
-
-    let kept = place_of(main, None, None)
-        .ok()
-        .and_then(|place| place.base)
-        .map(|base| base.join(STREAMS).join(&stream.name))
-        .filter(|kept| kept.is_dir())
-        .unwrap_or_else(|| stream.home.clone());
+// takes a finished stream away: its worktree and branch, then its folder
+// unless there is still something in it to carry over. Nothing is forced
+// but what closing checked or the owner gave up: a closed stream's
+// worktree goes even with heeded's own files in it, and its branch even
+// unmerged, so long as neither has changed since.
+fn clear(main: &Path, stream: &Stream, here: &Path, keep: bool) -> Result<Vec<String>, String> {
     let mut gone: Vec<String> = Vec::new();
 
     if let Some(tree) = &stream.root {
@@ -521,7 +520,20 @@ checkout does not have. Merge its branch or delete it first.",
             ));
         }
         let at = tree.display().to_string();
-        if git(main, &["worktree", "remove", &at]).is_none() {
+        let since = dirty(tree, &stream.home);
+        if stream.closed && !stream.discard && !since.is_empty() {
+            return Err(format!(
+                "Stream \"{}\" has changed since it was closed: {}. Nothing was removed.",
+                stream.name,
+                some(&since)
+            ));
+        }
+        let removed = if stream.closed {
+            git(main, &["worktree", "remove", "--force", &at])
+        } else {
+            git(main, &["worktree", "remove", &at])
+        };
+        if removed.is_none() {
             return Err(format!(
                 "git would not remove the worktree {at}: it holds something not committed. \
 Nothing was removed."
@@ -529,17 +541,229 @@ Nothing was removed."
         }
         gone.push(at);
     }
-    if let Some(branch) = stream.branch.as_ref().filter(|_| !stream.gone)
-        && git(main, &["branch", "-d", branch]).is_some()
-    {
-        gone.push(format!("branch {branch}"));
+    if let Some(branch) = stream.branch.as_ref().filter(|_| !stream.gone) {
+        let named = format!("refs/heads/{branch}");
+        let tip = git(main, &["rev-parse", "--verify", "--quiet", &named]);
+        let still = tip.map(|tip| tip.trim().to_string()) == stream.shut;
+        let flag = if stream.closed && (still || stream.discard) {
+            "-D"
+        } else {
+            "-d"
+        };
+        if git(main, &["branch", flag, branch]).is_some() {
+            gone.push(format!("branch {branch}"));
+        }
     }
-    if kept.is_dir() {
+
+    let kept = place_of(main, None, None)
+        .ok()
+        .and_then(|place| place.base)
+        .map(|base| base.join(STREAMS).join(&stream.name))
+        .filter(|kept| kept.is_dir())
+        .unwrap_or_else(|| stream.home.clone());
+    if !keep && kept.is_dir() {
         std::fs::remove_dir_all(&kept).map_err(|ex| format!("{}: {ex}", kept.display()))?;
         gone.push(kept.display().to_string());
     }
 
     Ok(gone)
+}
+
+/// Removes a stream that is done with: merged, closed, or left with no
+/// branch. Its worktree and branch, where git agrees they hold nothing
+/// more, then its folder. What was removed, or why not. `here` is where
+/// the command was run, which must not be the worktree it would take away.
+pub fn drop(main: &Path, name: &str, here: &Path) -> Result<Vec<String>, String> {
+    let all = streams_of(main);
+    let Some(stream) = all.iter().find(|stream| stream.name == slug(name)) else {
+        return Err(format!(
+            "No stream \"{name}\". `heeded streams` lists them."
+        ));
+    };
+    if !over(stream) {
+        return Err(format!(
+            "Stream \"{}\" is not done with: {}, with {} changed that the main \
+checkout does not have. Merge its branch (heeded stream land), or close it without \
+merging (heeded stream close).",
+            stream.name,
+            whereabouts(stream),
+            count(stream.files.len(), "file")
+        ));
+    }
+
+    clear(main, stream, here, false)
+}
+
+/// What closing did, for the command to say.
+pub struct Closed {
+    pub name: String,
+    /// The command was run in the stream's own worktree, so nothing could
+    /// be removed yet and the session has still to leave.
+    pub inside: bool,
+    /// Its handoff holds something for the project's to carry over.
+    pub carries: bool,
+    pub removed: Vec<String>,
+}
+
+/// Ends a stream whose work is not going to be merged: a review, a trial,
+/// something given up. It refuses while the stream holds anything that
+/// closing would lose, unless `discard` says the owner has let it go: work
+/// not committed, commits that are on no other branch or remote, or moves
+/// nobody handed off. From the main checkout it then clears the stream
+/// away; from the stream's own worktree it marks it and leaves a pass, and
+/// `heeded streams --drop` finishes once the session has left.
+pub fn close(
+    main: &Path,
+    here: &Path,
+    name: Option<&str>,
+    discard: bool,
+) -> Result<Closed, String> {
+    let all = streams_of(main);
+    let wanted = name.map(slug);
+    let found = all.iter().find(|stream| match &wanted {
+        Some(name) => stream.name == *name,
+        None => stream.root.as_deref() == Some(here),
+    });
+    let Some(stream) = found else {
+        return Err(match name {
+            Some(name) => format!("No stream \"{name}\". `heeded streams` lists them."),
+            None => "This checkout is not a stream. From the main checkout, name one: \
+heeded stream close <name>"
+                .to_string(),
+        });
+    };
+    if stream.landed {
+        return Err(format!(
+            "Stream \"{}\" is merged already. Run: heeded streams --drop {}",
+            stream.name, stream.name
+        ));
+    }
+
+    let loose = stream
+        .root
+        .as_ref()
+        .map_or_else(Vec::new, |tree| dirty(tree, &stream.home));
+    let named = stream.branch.as_ref().filter(|_| !stream.gone);
+    let tip = named.and_then(|branch| {
+        git(
+            main,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/{branch}"),
+            ],
+        )
+    });
+    let tip = tip.map(|tip| tip.trim().to_string());
+    // commits this branch has that no other branch and no remote here does
+    let alone = match (named, &tip) {
+        (Some(branch), Some(tip)) => {
+            let skip = format!("--exclude={branch}");
+            let asked = [
+                "rev-list",
+                "--count",
+                tip,
+                "--not",
+                "--remotes",
+                &skip,
+                "--branches",
+            ];
+            git(main, &asked)
+                .and_then(|count| count.trim().parse::<usize>().ok())
+                .unwrap_or(0)
+        }
+        _ => 0,
+    };
+    if !discard {
+        let mut held: Vec<String> = Vec::new();
+        if !loose.is_empty() {
+            held.push(format!("work not committed ({})", some(&loose)));
+        }
+        if alone > 0 {
+            held.push(format!(
+                "{} on no other branch or remote here (they may still be where they were \
+fetched from)",
+                count(alone, "commit")
+            ));
+        }
+        if !held.is_empty() {
+            return Err(format!(
+                "Closing stream \"{}\" would lose {}. To keep it, commit and push it, or land \
+the stream. To throw it away the owner has to say so; then run: heeded stream close{} --discard",
+                stream.name,
+                held.join("; and "),
+                name.map_or_else(String::new, |name| format!(" {name}"))
+            ));
+        }
+        if stream.owed > 0 {
+            return Err(format!(
+                "Stream \"{}\" has {} since its handoff was written. Write {} first, with the \
+heeded:handoff skill, so that what it found is kept.",
+                stream.name,
+                count(stream.owed, "move"),
+                stream.home.join(HANDOFF).display()
+            ));
+        }
+    }
+
+    let mut facts = read_json(&stream.home.join(STREAM));
+    facts["closed"] = json!(iso(now_ms()));
+    facts["discard"] = json!(discard);
+    facts["tip"] = json!(tip);
+    let text = serde_json::to_string_pretty(&facts).unwrap_or_default();
+    let _ = std::fs::write(stream.home.join(STREAM), format!("{text}\n"));
+
+    // where the project's handoff will look for what to carry over: with
+    // tracked notes a stream's folder is in its own worktree, which is
+    // about to go
+    let base = place_of(main, None, None).ok().and_then(|place| place.base);
+    let kept = base.map(|base| base.join(STREAMS).join(&stream.name));
+    if let Some(kept) = kept.filter(|kept| !stream.blank && *kept != stream.home) {
+        let _ = std::fs::create_dir_all(&kept);
+        for file in [HANDOFF, STREAM] {
+            let _ = std::fs::copy(stream.home.join(file), kept.join(file));
+        }
+    }
+    let inside = stream.root.as_deref() == Some(here);
+    let marked = Stream {
+        closed: true,
+        discard,
+        shut: tip,
+        ..stream.clone()
+    };
+    let removed = if inside {
+        leave_pass(here, LEAVE, None);
+        vec![]
+    } else {
+        clear(main, &marked, here, !stream.blank)?
+    };
+
+    Ok(Closed {
+        name: stream.name.clone(),
+        inside,
+        carries: !stream.blank,
+        removed,
+    })
+}
+
+/// What a session owes the project's handoff as it leaves a stream whose
+/// handoff is at `handoff`: the landing, or the closing if there is
+/// something to carry over. `None` when it closed a stream nobody handed
+/// off in, which leaves the project nothing to record.
+pub fn leaving(handoff: &Path, name: &str) -> Option<String> {
+    let facts = handoff
+        .parent()
+        .map(|home| read_json(&home.join(STREAM)))
+        .unwrap_or_default();
+
+    if !facts["closed"].is_string() {
+        Some(format!("Land stream {name}"))
+    } else if untouched(handoff) {
+        None
+    } else {
+        Some(format!("Close stream {name}"))
+    }
 }
 
 // passes: a session is kept in the checkout it was first seen in, and a
@@ -622,10 +846,16 @@ pub fn worktrees_folder(said: &str, claude: bool) -> String {
 }
 
 /// Makes a stream ready to work in: a worktree on `branch` in `folder`
-/// under the main checkout, made from where the main checkout stands, or
-/// the one the branch already has. Its handoff is written if it has none, and a pass
+/// under the main checkout, or the one the branch already has. A new
+/// branch starts at `from`, else at the one remote branch of its name, else
+/// where the main checkout stands. Its handoff is written if it has none, and a pass
 /// is left so that the session that asked can move into it. The worktree.
-pub fn start(main: &Path, branch: &str, folder: &str) -> Result<PathBuf, String> {
+pub fn start(
+    main: &Path,
+    branch: &str,
+    folder: &str,
+    from: Option<&str>,
+) -> Result<PathBuf, String> {
     let named = git(main, &["check-ref-format", "--branch", branch]).is_some();
     if !named || branch.starts_with('-') {
         return Err(format!("\"{branch}\" is not a name a branch can have."));
@@ -663,10 +893,28 @@ pub fn start(main: &Path, branch: &str, folder: &str) -> Result<PathBuf, String>
                 ],
             )
             .is_some();
-            let made = if has {
-                git(main, &["worktree", "add", &at, branch])
-            } else {
-                git(main, &["worktree", "add", "-b", branch, &at])
+            // a branch that is new here starts from what was asked for,
+            // else from the one remote branch of that name (someone
+            // else's work, fetched to be looked at), else from where the
+            // main checkout stands
+            let theirs = git(
+                main,
+                &[
+                    "for-each-ref",
+                    "--format=%(refname:short)",
+                    &format!("refs/remotes/*/{branch}"),
+                ],
+            )
+            .unwrap_or_default();
+            let theirs: Vec<&str> = theirs.lines().collect();
+            let made = match (has, from, theirs.as_slice()) {
+                (true, ..) => git(main, &["worktree", "add", &at, branch]),
+                (false, Some(from), _) => git(main, &["worktree", "add", "-b", branch, &at, from]),
+                (false, None, [only]) => git(
+                    main,
+                    &["worktree", "add", "--track", "-b", branch, &at, only],
+                ),
+                (false, None, _) => git(main, &["worktree", "add", "-b", branch, &at]),
             };
             if made.is_none() {
                 return Err(format!(
@@ -693,9 +941,27 @@ pub fn start(main: &Path, branch: &str, folder: &str) -> Result<PathBuf, String>
             head.as_deref(),
         );
     }
+    // a stream that was closed and is wanted again is open again
+    if let Some(facts) = stream_home(&tree, main, branch).map(|home| home.join(STREAM)) {
+        let mut said = read_json(&facts);
+        if let Some(fields) = said
+            .as_object_mut()
+            .filter(|said| said.contains_key("closed"))
+        {
+            for key in ["closed", "discard", "tip"] {
+                fields.remove(key);
+            }
+            let text = serde_json::to_string_pretty(&said).unwrap_or_default();
+            let _ = std::fs::write(&facts, format!("{text}\n"));
+        }
+    }
     leave_pass(&tree, ENTER, snapshot(&tree, None).ok().as_ref());
 
     Ok(tree)
+}
+
+fn stream_home(tree: &Path, main: &Path, branch: &str) -> Option<PathBuf> {
+    place_of(tree, Some(main), Some(branch)).ok()?.home
 }
 
 /// What landing did, for the command to say.

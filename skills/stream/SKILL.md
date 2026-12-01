@@ -9,7 +9,11 @@ handoff of its own. This makes one ready and moves you into it,
 so the task is done there and the main checkout is left alone.
 
 Pick the branch: the name the user gave, or a short kebab-case
-one for the task. Then run exactly this, from any checkout of
+one for the task. To look at someone else's branch, such as a
+pull request, fetch it first (`git fetch <remote>`) and give
+its name: the worktree is then a checkout of theirs, tracking
+it. When that is done with and nothing is to be merged, the
+heeded:close skill ends it. Then run exactly this, from any checkout of
 the repo:
 
 ```

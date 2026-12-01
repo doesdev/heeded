@@ -30,7 +30,7 @@ Usage: heeded <command> [dir] [options]
   init     stamp a repo
   moves    what changed since the last handoff
   streams  the lines of work under way, one per worktree
-  stream   start a stream in a worktree, or land a finished one
+  stream   start a stream in a worktree, land it, or close it unmerged
   decision start the next decision record
   retro    log how a finished task turned out
   config   step through your settings, global or for this repo
@@ -85,13 +85,16 @@ fn help_for(topic: &str) -> Option<String> {
   they hold nothing more, then its folder. Carry what its handoff
   leaves open into the project's handoff first."
             .to_string(),
-        "stream" => "heeded stream start <branch>
+        "stream" => "heeded stream start <branch> [--from <ref>]
 heeded stream land [name]
+heeded stream close [name] [--discard]
 
-  The two ends of a stream's life, for a session to run.
+  The ends of a stream's life, for a session to run.
 
-  start makes a worktree on <branch> under the main checkout, from
-  where the main checkout stands, or finds the one the branch has. The
+  start makes a worktree on <branch> under the main checkout, or finds
+  the one the branch has. A branch that is new here starts at --from,
+  else at the one remote branch of that name (fetch it first, to look
+  at someone else's work), else where the main checkout stands. The
   folder is streams.worktrees if you set it, .claude/worktrees when
   Claude Code runs the command, and .worktrees otherwise; heeded hides
   it from this clone's git. It writes the
@@ -106,7 +109,17 @@ heeded stream land [name]
   worktree, or from the main checkout with the stream's name. It goes
   by permission.commit. A session that ran it in the worktree and then
   returns to the main checkout is the project's again, and owes the
-  project's handoff for the landing."
+  project's handoff for the landing.
+
+  close ends a stream that is not going to be merged: a review, a
+  trial, something given up. It refuses while closing would lose
+  anything: work not committed, commits on no other branch or remote
+  here, or moves nobody handed off. --discard says the owner has let
+  that go, and always needs their OK. From the main checkout, with the
+  stream's name, it clears the stream away. In the stream's worktree it
+  marks it, and heeded streams --drop finishes once the session has
+  left. A stream nobody handed off in leaves the project nothing to
+  record."
             .to_string(),
         "decision" => "heeded decision <title>
 
@@ -164,11 +177,11 @@ pub struct Args {
     pub flags: Vec<String>,
 }
 
-const VALUED: [&str; 7] = [
-    "notes", "private", "task", "outcome", "class", "note", "drop",
+const VALUED: [&str; 8] = [
+    "notes", "private", "task", "outcome", "class", "note", "drop", "from",
 ];
-const SWITCHES: [&str; 7] = [
-    "tracked", "global", "local", "show", "help", "version", "check",
+const SWITCHES: [&str; 8] = [
+    "tracked", "global", "local", "show", "help", "version", "check", "discard",
 ];
 
 pub fn parse(argv: &[String]) -> Result<Args, String> {
@@ -320,7 +333,7 @@ fn stream(root: &Path, args: &Args) -> Result<(), String> {
             let said = settings_for(&held, &home_dir());
             let claude = std::env::var_os("CLAUDECODE").is_some_and(|set| !set.is_empty());
             let folder = streams::worktrees_folder(get_str(&said, "streams", "worktrees"), claude);
-            let tree = streams::start(&main, branch, &folder)?;
+            let tree = streams::start(&main, branch, &folder, args.value("from"))?;
             let now = stamped(&tree)?;
             let stamp = now.stamp.as_deref().unwrap_or(&now.root);
             let settings = settings_for(Path::new(stamp), &home_dir());
@@ -362,6 +375,36 @@ stream's handoff: carry over what it leaves open.\n\
                 main.display(),
                 done.name
             );
+            Ok(())
+        }
+        (Some("close"), name) => {
+            let done = streams::close(&main, root, name, args.has("discard"))?;
+
+            println!("Closed: stream {} will not be merged.", done.name);
+            for gone in &done.removed {
+                println!("removed {gone}");
+            }
+            let carry = if done.carries {
+                "\n- Write the project's handoff with the heeded:handoff skill. `heeded moves` \
+names this stream's handoff: carry over what it leaves open."
+            } else {
+                ""
+            };
+            if done.inside {
+                println!(
+                    "Next, in this order:\n- Leave the worktree: the ExitWorktree tool with \
+action \"keep\" if you have it; if not, do what follows from {}.{carry}\n- `heeded streams \
+--drop {}` removes the stream's worktree, its branch and its folder.",
+                    main.display(),
+                    done.name
+                );
+            } else if done.carries {
+                println!(
+                    "Next, in this order:{carry}\n- `heeded streams --drop {}` removes the \
+stream's folder.",
+                    done.name
+                );
+            }
             Ok(())
         }
         _ => Err(help_for("stream").unwrap_or_default()),

@@ -427,6 +427,7 @@ pub fn handle(store: &Store, home: &Path, event: &Event) -> Result<Outcome, Stri
     // there before it was let in is its work, and what it did on the way
     // in is. What it owed, it still owes. Back in the main checkout it
     // owes the project's handoff for the landing.
+    let saved_file = saved.as_ref().and_then(|state| state.last.file.clone());
     if let (Some((to, how)), Some(state)) = (&passed, saved.as_mut()) {
         state.checkout = to.clone();
         state.last = now.clone();
@@ -441,20 +442,24 @@ pub fn handle(store: &Store, home: &Path, event: &Event) -> Result<Outcome, Stri
                     state.sides.insert(side.root, side.tree);
                 }
             }
+            // nothing is owed for closing a stream nobody handed off in
             Move::Out(name) => {
-                let landed = Entry {
-                    tool: "Bash".to_string(),
-                    what: format!("Land stream {name}"),
-                    ..Entry::default()
-                };
-                let mut line = Map::new();
-                line.insert("ts".into(), json!(iso(now_ms())));
-                line.insert("session".into(), json!(id));
-                if let Ok(Value::Object(fields)) = serde_json::to_value(&landed) {
-                    line.extend(fields);
+                let left = saved_file.as_deref().map(Path::new);
+                if let Some(what) = left.and_then(|file| streams::leaving(file, name)) {
+                    let landed = Entry {
+                        tool: "Bash".to_string(),
+                        what,
+                        ..Entry::default()
+                    };
+                    let mut line = Map::new();
+                    line.insert("ts".into(), json!(iso(now_ms())));
+                    line.insert("session".into(), json!(id));
+                    if let Ok(Value::Object(fields)) = serde_json::to_value(&landed) {
+                        line.extend(fields);
+                    }
+                    journal.append(&Value::Object(line));
+                    state.pending.push(landed);
                 }
-                journal.append(&Value::Object(line));
-                state.pending.push(landed);
             }
         }
         store.save(&id, &serde_json::to_value(&*state).unwrap_or(Value::Null));

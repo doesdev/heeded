@@ -949,6 +949,20 @@ fn landing_a_stream_goes_by_the_say_on_commits() {
     set("forbidden");
     assert_eq!(land(&session).0.as_deref(), Some("deny"));
 
+    // closing one loses nothing unless told to, and being told to is
+    // always the owner's to OK, whatever the say on commits
+    set("allow");
+    let close = |command: &str| {
+        decision(&session.hook(
+            "PreToolUse",
+            json!({ "tool_name": "Bash", "tool_input": { "command": command } }),
+        ))
+    };
+    assert_eq!(close("heeded stream close"), (None, String::new()));
+    let asked = close("heeded stream close review --discard");
+    assert_eq!(asked.0.as_deref(), Some("ask"));
+    assert!(asked.1.contains("throwing away what a stream holds"));
+
     // starting one changes nothing that cannot be thrown away
     set("ask");
     let start = decision(&session.hook(
@@ -1697,6 +1711,60 @@ fn a_session_moves_into_a_stream_it_started_and_back_when_it_lands() {
     let refused = stay.stop();
     assert_eq!(refused.status, 2);
     assert!(refused.stderr.contains("streams"));
+}
+
+#[test]
+fn closing_a_stream_owes_the_project_only_what_was_handed_off() {
+    let lab = Lab::new("close-pass");
+    let repo = lab.repo(false);
+    assert_eq!(lab.bin(&repo, &["init"]).status, 0);
+    let session = lab.session(&repo, "reviewer");
+    session.start();
+    let at = |cwd: &std::path::Path, event: &str, extra: serde_json::Value| {
+        let mut input = json!({ "cwd": cwd.display().to_string() });
+        input
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        session.hook(event, input)
+    };
+    let ran = |cwd: &std::path::Path, said: &str| {
+        at(
+            cwd,
+            "PostToolUse",
+            json!({ "tool_name": "Bash", "tool_input": { "description": said } }),
+        )
+    };
+    let enter = |name: &str| {
+        assert_eq!(lab.bin(&repo, &["stream", "start", name]).status, 0);
+        let tree = repo.join(".worktrees").join(name);
+        ran(&tree, "Look around");
+        tree
+    };
+
+    // looked and left: back in the main checkout nothing is owed
+    let tree = enter("looked");
+    assert_eq!(lab.bin(&tree, &["stream", "close"]).status, 0);
+    ran(&repo, "Back");
+    assert_eq!(session.stop().status, 0);
+    assert!(session.journal().is_empty());
+    assert_eq!(lab.bin(&repo, &["streams", "--drop", "looked"]).status, 0);
+
+    // found something and handed it off: the project's handoff is owed it
+    let tree = enter("found");
+    let handoff = std::path::PathBuf::from(native(&repo, ".heeded/streams/found/handoff.md"));
+    std::fs::write(&handoff, "# Handoff\n\nLast session: now (test)\n").unwrap();
+    at(
+        &tree,
+        "PostToolUse",
+        json!({ "tool_name": "Write", "tool_input": { "file_path": handoff.display().to_string() } }),
+    );
+    assert_eq!(lab.bin(&tree, &["stream", "close"]).status, 0);
+    ran(&repo, "Back");
+    let refused = session.stop();
+    assert_eq!(refused.status, 2);
+    assert!(refused.stderr.contains("- Bash Close stream found"));
+    assert!(refused.stderr.contains(&native(&repo, HANDOFF)));
 }
 
 // shared checkouts
