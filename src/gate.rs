@@ -9,19 +9,31 @@ use crate::clock::{iso, now_ms};
 use crate::consts::{JOURNAL_MAX, MAX_BLOCKS};
 use crate::harness::{Event, Outcome};
 use crate::journal::{Journal, unhanded};
+use crate::presence::{Calls, Other, Presence};
 use crate::session::{
     Entry, OUTSIDE, State, UNTRACKED, decide, directives_note, leftover_note, live, notes_note,
-    open, reason_for, to_move, track,
+    open, reason_for, shared_note, stream_note, to_move, track,
 };
 use crate::settings::{directives_of, oracle_of, settings_for};
-use crate::snapshot::{Snapshot, checkout_of, moved, ours_of, project_side, snapshot};
+use crate::snapshot::{Snapshot, checkout_of, hash_file, moved, ours_of, project_side, snapshot};
 use crate::store::Store;
+use crate::streams;
 
 fn plain(tool: &str) -> Entry {
     Entry {
         tool: tool.to_string(),
         ..Entry::default()
     }
+}
+
+fn saved(store: &Store, id: &str) -> Option<State> {
+    store
+        .load(id)
+        .and_then(|saved| serde_json::from_value(saved).ok())
+}
+
+fn call_of(event: &Event) -> String {
+    event.call.clone().unwrap_or_else(|| "-".to_string())
 }
 
 /// One event's view of one session: the repo as it is now, and where the
@@ -32,28 +44,31 @@ struct Turn<'a> {
     id: String,
     session: Option<String>,
     checkout: Option<String>,
-    project: &'a Path,
+    saved: Option<State>,
+    calls: Calls,
     journal: Journal,
     now: Snapshot,
+    /// Other sessions that may have changed this checkout since this one
+    /// last looked.
+    others: Vec<Other>,
+    /// This event found a stream with no handoff and wrote a blank one.
+    fresh: bool,
 }
 
 impl Turn<'_> {
     fn load(&self) -> State {
-        self.store
-            .load(&self.id)
-            .and_then(|saved| serde_json::from_value(saved).ok())
-            .unwrap_or_else(|| self.first())
+        self.saved.clone().unwrap_or_else(|| self.first())
     }
 
-    // a session kept in a worktree starts knowing how the project's own
-    // checkout looks, so only a change there is its work
+    // a session kept in a worktree starts knowing how the main checkout
+    // looks, so only a change there is its work
     fn first(&self) -> State {
         let mut state = State {
             checkout: self.checkout.clone(),
             ..open(&self.now)
         };
-        if self.checkout.is_some() {
-            let side = project_side(self.project);
+        if let (Some(_), Some(main)) = (&self.checkout, &self.now.main) {
+            let side = project_side(Path::new(main));
             state.sides.insert(side.root, side.tree);
         }
 
@@ -80,8 +95,8 @@ impl Turn<'_> {
         self.journal.append(&Value::Object(line));
     }
 
-    fn sync(&self, mv: Entry) -> State {
-        let state = self.load();
+    // whatever changed since `state` last looked is one move, `mv`
+    fn settle(&self, state: State, mv: Entry) -> State {
         let (last, now) = (&state.last, &self.now);
         let moved = moved(
             Path::new(&now.root),
@@ -99,8 +114,55 @@ impl Turn<'_> {
         state
     }
 
+    // whatever changed since `state` last looked was someone else's: it is
+    // neither this session's move nor, if it wrote the handoff, its handoff
+    fn adopt(&self, state: State) -> State {
+        let mut state = State {
+            last: self.now.clone(),
+            ..state
+        };
+        if let Some(side) = &self.now.side {
+            state.sides.insert(side.root.clone(), side.tree.clone());
+        }
+        self.save(&state);
+
+        state
+    }
+
+    // between this session's turns a change is the human's, unless another
+    // session is at work here, when there is no telling whose it is
+    fn idle(&self) -> State {
+        let state = self.load();
+        self.calls.clear();
+
+        if self.others.is_empty() {
+            self.settle(state, plain(OUTSIDE))
+        } else {
+            self.adopt(state)
+        }
+    }
+
+    // said once, the first time another session is found mid-turn here
+    fn shared(&self, state: &State) -> String {
+        let busy: Vec<String> = self
+            .others
+            .iter()
+            .filter(|other| other.busy)
+            .map(|other| other.name.clone())
+            .collect();
+        if busy.is_empty() || state.warned || !state.stamped {
+            return String::new();
+        }
+        self.save(&State {
+            warned: true,
+            ..state.clone()
+        });
+
+        shared_note(&busy)
+    }
+
     fn start(&self) -> Outcome {
-        let state = self.sync(plain(OUTSIDE));
+        let state = self.idle();
         let Some(notes) = self.now.notes.as_deref().filter(|_| state.stamped) else {
             return Outcome::default();
         };
@@ -108,19 +170,27 @@ impl Turn<'_> {
         self.journal.trim(JOURNAL_MAX);
         let left = unhanded(&self.journal.read(), self.session.as_deref());
         let file = self.now.file.as_deref().unwrap_or("");
-        let settings = settings_for(Path::new(&self.now.root), self.home);
+        let stamp = self.now.stamp.as_deref().unwrap_or(&self.now.root);
+        let settings = settings_for(Path::new(stamp), self.home);
+        let oracle = oracle_of(&settings);
         let private = Path::new(file)
             .parent()
             .map(|dir| dir.display().to_string())
             .filter(|dir| dir != notes);
         let parts = [
-            notes_note(notes, private.as_deref(), oracle_of(&settings)),
+            if self.now.stream.is_some() {
+                stream_note(&self.now, self.fresh, oracle)
+            } else {
+                notes_note(notes, private.as_deref(), oracle)
+            },
             directives_note(&directives_of(&settings)),
             if left.is_empty() {
                 String::new()
             } else {
                 leftover_note(file, &left)
             },
+            streams::brief(&self.now),
+            self.shared(&state),
         ];
         let context: Vec<String> = parts.into_iter().filter(|part| !part.is_empty()).collect();
 
@@ -130,8 +200,48 @@ impl Turn<'_> {
         }
     }
 
+    fn prompt(&self) -> Outcome {
+        let state = self.idle();
+
+        Outcome {
+            context: Some(self.shared(&state)).filter(|note| !note.is_empty()),
+            ..Outcome::default()
+        }
+    }
+
+    // a call marked before it ran is judged against that mark: with another
+    // session at work here, only what changed while it ran is this session's.
+    // Unmarked, there is no telling who wrote the handoff, unless the call
+    // was an edit of it (`wrote`): the work is taken on, the write is not.
+    fn tool(&self, call: &str, mv: Entry, wrote: bool) -> State {
+        let mut state = self.load();
+        match self.calls.end(call) {
+            Some(before) => state.last = before,
+            None if !self.others.is_empty() && !wrote => {
+                state.last.handoff = self.now.handoff.clone();
+            }
+            None => {}
+        }
+
+        self.settle(state, mv)
+    }
+
     fn stop(&self) -> Outcome {
-        let state = self.sync(plain(UNTRACKED));
+        let state = self.load();
+        // every call that began has ended, so with another session at
+        // work here what changed since the last one is not this session's
+        let done = self.calls.clear();
+        let state = if self.others.is_empty() {
+            self.settle(state, plain(UNTRACKED))
+        } else if done {
+            self.adopt(state)
+        } else {
+            // a call never came back, so the work may be this session's;
+            // a handoff written meanwhile is not taken for its own
+            let mut state = state;
+            state.last.handoff = self.now.handoff.clone();
+            self.settle(state, plain(UNTRACKED))
+        };
         let (block, why) = decide(&state, &self.now, live(&state.agents, now_ms() as f64));
 
         if !block {
@@ -184,16 +294,14 @@ impl Turn<'_> {
     }
 }
 
-// the checkout a session keeps its notes in, fixed when it is first seen:
-// a session started in a stamped worktree of the project (the project is
-// the event's folder, the worktree its cwd) writes that worktree's handoff,
-// which its branch carries, and leaves the project's alone
-fn checkout_for(store: &Store, id: &str, event: &Event) -> Option<String> {
-    if let Some(saved) = store.load(id) {
-        return saved
-            .get("checkout")
-            .and_then(Value::as_str)
-            .map(str::to_string);
+// the checkout a session is kept in, fixed when it is first seen: a
+// session started in a linked worktree of the project (the worktree is
+// its cwd, whatever folder the harness calls the project) is that
+// worktree's, and a later `cd` cannot move it. A subagent is its
+// session's, wherever it works.
+fn checkout_for(saved: Option<&State>, event: &Event) -> Option<String> {
+    if let Some(saved) = saved {
+        return saved.checkout.clone();
     }
     if event.agent.is_some() {
         return None;
@@ -202,41 +310,98 @@ fn checkout_for(store: &Store, id: &str, event: &Event) -> Option<String> {
     checkout_of(Path::new(&event.dir), event.cwd.as_deref()).map(|side| side.display().to_string())
 }
 
+// a stream nobody has handed off in gets a blank handoff, so that it is
+// gated from its first move. Never for one this session has seen with a
+// handoff: deleting that must not be a way past the gate.
+fn opened(saved: Option<&State>, event: &Event, now: &mut Snapshot) -> bool {
+    let (Some(stream), Some(file), Some(trunk)) = (&now.stream, &now.file, &now.trunk) else {
+        return false;
+    };
+    let known = saved.is_some_and(|state| state.stamped && state.last.file == now.file);
+    let gated = Path::new(trunk).is_file();
+    if now.handoff.is_some() || known || !gated || event.agent.is_some() {
+        return false;
+    }
+
+    let (branch, head) = (now.branch.as_deref(), now.head.as_deref());
+    streams::open(Path::new(file), stream, branch, head);
+    now.handoff = hash_file(Path::new(file));
+
+    now.handoff.is_some()
+}
+
+/// Before a tool call: marks it as begun. With another session at work
+/// in the same checkout the mark holds how the repo looks, which costs a
+/// `git status`; alone it costs none. Never writes the session's state: a
+/// hook after another call may be writing it.
+pub fn before(store: &Store, event: &Event) {
+    let id = event.id.as_deref().unwrap_or("undefined");
+    let Some(state) = saved(store, id).filter(|state| state.stamped) else {
+        return;
+    };
+
+    let others = Presence::new(store.dir(), &state.last.root).others(id, now_ms());
+    let dir = state.checkout.as_deref().unwrap_or(&event.dir);
+    let mark = (!others.is_empty())
+        .then(|| snapshot(Path::new(dir), event.cwd.as_deref()).ok())
+        .flatten();
+    Calls::new(store.dir(), id).begin(&call_of(event), mark.as_ref());
+}
+
 pub fn handle(store: &Store, home: &Path, event: &Event) -> Result<Outcome, String> {
     let id = event.id.clone().unwrap_or_else(|| "undefined".to_string());
-    let checkout = checkout_for(store, &id, event);
+    let saved = saved(store, &id);
+    let checkout = checkout_for(saved.as_ref(), event);
     let dir = checkout.as_deref().unwrap_or(&event.dir);
-    let now = snapshot(Path::new(dir), event.cwd.as_deref())?;
+    let mut now = snapshot(Path::new(dir), event.cwd.as_deref())?;
+    let fresh = opened(saved.as_ref(), event, &mut now);
+    let presence = Presence::new(store.dir(), &now.root);
     let turn = Turn {
         store,
         home,
+        others: presence.others(&id, now_ms()),
+        calls: Calls::new(store.dir(), &id),
         id,
         checkout,
-        project: Path::new(&event.dir),
+        saved,
+        fresh,
         session: event.id.clone(),
         journal: Journal::new(now.journal.as_ref().map(PathBuf::from)),
         now,
     };
     let agent = event.agent.as_deref().unwrap_or("undefined");
+    let name = event.name.as_deref();
 
-    Ok(match event.name.as_deref() {
+    let outcome = match name {
         Some("start") => turn.start(),
-        Some("prompt") => {
-            turn.sync(plain(OUTSIDE));
-            Outcome::default()
-        }
+        Some("prompt") => turn.prompt(),
         Some("tool") => {
             let tool = event.tool.as_deref().unwrap_or("");
             let mv = to_move(tool, &event.input, &turn.now.root);
-            turn.sync(Entry {
-                agent: event.agent.clone(),
-                ..mv
-            });
+            let wrote = matches!(tool, "Edit" | "Write")
+                && turn.now.file.is_some()
+                && ours_of(&turn.now).first() == Some(&mv.what);
+            turn.tool(
+                &call_of(event),
+                Entry {
+                    agent: event.agent.clone(),
+                    ..mv
+                },
+                wrote,
+            );
             Outcome::default()
         }
         Some("agent-start") => turn.agent(agent, true),
         Some("agent-stop") => turn.agent(agent, false),
         Some("stop") => turn.stop(),
         _ => Outcome::default(),
-    })
+    };
+
+    // in a turn from its prompt until a stop that is let through
+    if turn.now.notes.is_some() {
+        let resting = name == Some("start") || (name == Some("stop") && outcome.refusal.is_none());
+        presence.mark(&turn.id, now_ms(), resting);
+    }
+
+    Ok(outcome)
 }

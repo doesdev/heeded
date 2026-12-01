@@ -7,15 +7,17 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use crate::clock::{iso, minute, now_ms};
-use crate::consts::{HANDOFF, JOURNAL, MARKER, NOTES, ORACLE, REWORK, SETTINGS, home_dir};
-use crate::git::{git, root_of};
+use crate::consts::{DECISIONS, MARKER, NOTES, ORACLE, REWORK, SETTINGS, home_dir};
+use crate::git::{git, root_of, worktrees};
 use crate::journal::{Journal, since_handoff};
-use crate::notes::{notes_of, private_of};
-use crate::paths::resolve;
+use crate::notes::{notes_of, place_of};
+use crate::paths::{resolve, within};
 use crate::rework::{CLASSES, OUTCOMES, check_rework};
 use crate::scaffold::scaffold;
 use crate::session::listed_values;
 use crate::settings::{defaults, directives_of, oracle_of, read_json, settings_for, user_settings};
+use crate::snapshot::{Snapshot, snapshot};
+use crate::streams;
 use crate::update::update;
 use crate::wizard::walk;
 
@@ -25,6 +27,8 @@ Usage: heeded <command> [dir] [options]
 
   init     stamp a repo
   moves    what changed since the last handoff
+  streams  the lines of work under way, one per worktree
+  decision start the next decision record
   retro    log how a finished task turned out
   config   step through your settings, global or for this repo
   update   install the latest release and update the plugin
@@ -32,7 +36,7 @@ Usage: heeded <command> [dir] [options]
   help     this, or more about one command (heeded help config)
 
 [dir] defaults to the current folder; any folder in a repo means
-that repo.";
+that repo, and in a worktree of it, that worktree.";
 
 fn help_for(topic: &str) -> Option<String> {
     let user_file = home_dir().join(SETTINGS);
@@ -59,7 +63,29 @@ fn help_for(topic: &str) -> Option<String> {
         "moves" => "heeded moves [dir]
 
   Prints the time, where the handoff is, and every move the hooks
-  logged since the handoff was last written."
+  logged since the handoff was last written. In a linked worktree
+  that is the stream's own handoff. In the main checkout it also
+  lists the streams that are done with and still to be folded in."
+            .to_string(),
+        "streams" => "heeded streams [dir] [--drop <name>]
+
+  Lists the lines of work under way in a repo. The main checkout
+  keeps the project's handoff. Every linked worktree a session starts
+  in is a stream, named for its branch, with a handoff and journal of
+  its own. For each: its branch and folder, its handoff, the moves
+  since, and the files it changed that the main checkout does not
+  have. Then the files changed in more than one place.
+
+  --drop removes a stream's folder once its branch is merged into the
+  main checkout's or is gone. Carry what its handoff leaves open into
+  the project's handoff first."
+            .to_string(),
+        "decision" => "heeded decision <title>
+
+  Starts the next decision record in the notes of the repo you are
+  in: decisions/NNNN-kebab-title.md, dated, in the fixed shape. The
+  number is one past the highest in any branch, remote branch or
+  worktree, so that two lines of work never take the same one."
             .to_string(),
         "retro" => format!(
             "heeded retro [dir] --task <text> --outcome <outcome> --class <class>
@@ -110,7 +136,9 @@ pub struct Args {
     pub flags: Vec<String>,
 }
 
-const VALUED: [&str; 6] = ["notes", "private", "task", "outcome", "class", "note"];
+const VALUED: [&str; 7] = [
+    "notes", "private", "task", "outcome", "class", "note", "drop",
+];
 const SWITCHES: [&str; 7] = [
     "tracked", "global", "local", "show", "help", "version", "check",
 ];
@@ -158,13 +186,18 @@ impl Args {
     }
 }
 
-fn stamped(root: &Path) -> Result<PathBuf, String> {
-    notes_of(root)?.ok_or_else(|| {
-        format!(
+// the checkout at `root` as the gate sees it, or why it is not gated
+fn stamped(root: &Path) -> Result<Snapshot, String> {
+    let now = snapshot(root, None)?;
+
+    if now.notes.is_some() {
+        Ok(now)
+    } else {
+        Err(format!(
             "{} has no {MARKER}. Stamp it with: heeded init",
             root.display()
-        )
-    })
+        ))
+    }
 }
 
 fn init(root: &Path, args: &Args) -> Result<(), String> {
@@ -189,24 +222,181 @@ fn init(root: &Path, args: &Args) -> Result<(), String> {
 }
 
 fn moves(root: &Path) -> Result<(), String> {
-    stamped(root)?;
-    let notes = private_of(root)?.unwrap_or_default();
-    let all = Journal::new(Some(notes.join(JOURNAL))).read();
+    let now = stamped(root)?;
+    let all = Journal::new(now.journal.as_ref().map(PathBuf::from)).read();
     let left = since_handoff(&all);
 
     println!("Now: {}", minute(now_ms()));
-    println!("Handoff: {}", notes.join(HANDOFF).display());
+    if let Some(stream) = &now.stream {
+        println!("Stream: {stream}");
+    }
+    println!("Handoff: {}", now.file.as_deref().unwrap_or_default());
     if left.is_empty() {
         println!("No moves since it was last written.");
     } else {
         println!("Moves since it was last written:\n{}", listed_values(left));
     }
 
+    // the main checkout takes in what a finished stream left open
+    let main = now.main.as_deref().map(Path::new);
+    let done = match main.filter(|_| now.stream.is_none()) {
+        Some(main) => streams::landed(main, &streams::streams_of(main)),
+        None => vec![],
+    };
+    if !done.is_empty() {
+        println!("Streams done with, to fold into this handoff:");
+        for line in done {
+            println!("- {line}");
+        }
+    }
+
     Ok(())
 }
 
+fn main_of(root: &Path) -> Result<PathBuf, String> {
+    let now = stamped(root)?;
+
+    Ok(now.main.map_or_else(|| root.to_path_buf(), PathBuf::from))
+}
+
+fn board(root: &Path, args: &Args) -> Result<(), String> {
+    let main = main_of(root)?;
+
+    if let Some(name) = args.value("drop") {
+        let gone = streams::drop(&main, name)?;
+        println!("removed {}", gone.display());
+        return Ok(());
+    }
+
+    let now = stamped(&main)?;
+    println!("Now: {}", minute(now_ms()));
+    println!("Main checkout: {}", main.display());
+    println!("  Handoff: {}", now.file.as_deref().unwrap_or_default());
+    println!("{}", streams::board(&main));
+
+    Ok(())
+}
+
+// decision
+
+fn number_of(name: &str) -> Option<u32> {
+    let digits: String = name.chars().take_while(char::is_ascii_digit).collect();
+
+    name[digits.len()..]
+        .starts_with('-')
+        .then(|| digits.parse().ok())
+        .flatten()
+}
+
+fn on_disk(decisions: &Path) -> Vec<String> {
+    std::fs::read_dir(decisions)
+        .map(|found| {
+            found
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+// record names in every branch and remote branch, for notes git tracks
+fn in_refs(root: &Path, decisions: &Path) -> Vec<String> {
+    let at = within(root, decisions);
+    if at.starts_with("..") || Path::new(&at).is_absolute() {
+        return vec![];
+    }
+
+    let refs = git(
+        root,
+        &[
+            "for-each-ref",
+            "--format=%(objectname)",
+            "refs/heads",
+            "refs/remotes",
+        ],
+    )
+    .unwrap_or_default();
+    let mut tips: Vec<&str> = refs.lines().collect();
+    tips.sort_unstable();
+    tips.dedup();
+
+    tips.iter()
+        .filter_map(|tip| git(root, &["ls-tree", "--name-only", tip, &format!("{at}/")]))
+        .flat_map(|listed| {
+            listed
+                .lines()
+                .filter_map(|file| file.rsplit('/').next().map(str::to_string))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+fn kebab(title: &str) -> String {
+    let words: Vec<String> = title
+        .to_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_string)
+        .collect();
+
+    words.join("-")
+}
+
+fn decision(root: &Path, title: &str) -> Result<(), String> {
+    let now = stamped(root)?;
+    let name = kebab(title);
+    if name.is_empty() {
+        return Err(help_for("decision").unwrap_or_default());
+    }
+
+    let decisions = PathBuf::from(now.notes.unwrap_or_default()).join(DECISIONS);
+    // every checkout's folder, for records not committed yet
+    let elsewhere = worktrees(root).into_iter().filter_map(|tree| {
+        let main = now.main.as_deref().map(Path::new);
+        let place = place_of(&tree.root, main, tree.branch.as_deref()).ok()?;
+
+        Some(place.notes?.join(DECISIONS))
+    });
+    let taken = on_disk(&decisions)
+        .into_iter()
+        .chain(elsewhere.flat_map(|folder| on_disk(&folder)))
+        .chain(in_refs(root, &decisions))
+        .filter_map(|name| number_of(&name))
+        .max()
+        .unwrap_or(0);
+    std::fs::create_dir_all(&decisions).map_err(|ex| format!("{}: {ex}", decisions.display()))?;
+
+    // another line of work may take a number first: the next free one
+    for number in taken + 1..taken + 100 {
+        let file = decisions.join(format!("{number:04}-{name}.md"));
+        let text = format!(
+            "# {number:04}: {}\n\nDate: {}\nStatus: accepted\n\n## Context\n\n\
+## Decision\n\n## Consequences\n",
+            title.trim(),
+            minute(now_ms())
+        );
+        let opened = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&file);
+
+        match opened {
+            Ok(mut out) => {
+                out.write_all(text.as_bytes())
+                    .map_err(|ex| format!("{}: {ex}", file.display()))?;
+                println!("created {}", file.display());
+                return Ok(());
+            }
+            Err(ex) if ex.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(ex) => return Err(format!("{}: {ex}", file.display())),
+        }
+    }
+
+    Err(format!("No free number in {}", decisions.display()))
+}
+
 fn retro(root: &Path, args: &Args) -> Result<(), String> {
-    let notes = stamped(root)?;
+    let notes = PathBuf::from(stamped(root)?.notes.unwrap_or_default());
     let (task, outcome, class) = (
         args.value("task").unwrap_or(""),
         args.value("outcome").unwrap_or(""),
@@ -321,6 +511,9 @@ fn asker() -> Box<dyn FnMut(&str) -> String> {
 }
 
 fn config(root: &Path, args: &Args) -> Result<(), String> {
+    // a worktree with no marker of its own is under the main checkout's
+    let held = snapshot(root, None).ok().and_then(|now| now.stamp);
+    let root = held.as_deref().map_or(root, Path::new);
     let (global, local) = (args.has("global"), args.has("local"));
     if args.has("show") || (!global && !local && !std::io::stdin().is_terminal()) {
         return show(root);
@@ -396,7 +589,10 @@ pub fn run(argv: &[String]) -> Result<(), String> {
     if name == "update" {
         return update(args.has("check"));
     }
-    if !matches!(name, "init" | "moves" | "retro" | "config") {
+    if !matches!(
+        name,
+        "init" | "moves" | "streams" | "decision" | "retro" | "config"
+    ) {
         return Err(unknown(name));
     }
     if args.has("global") && args.has("local") {
@@ -404,11 +600,15 @@ pub fn run(argv: &[String]) -> Result<(), String> {
     }
 
     let here = std::env::current_dir().unwrap_or_default();
-    let root = root_of(&resolve(&here, arg.unwrap_or(".")));
+    // a decision's argument is its title, and it is filed where you are
+    let dir = if name == "decision" { None } else { arg };
+    let root = root_of(&resolve(&here, dir.unwrap_or(".")));
 
     match name {
         "init" => init(&root, &args),
         "moves" => moves(&root),
+        "streams" => board(&root, &args),
+        "decision" => decision(&root, arg.unwrap_or_default()),
         "retro" => retro(&root, &args),
         _ => config(&root, &args),
     }

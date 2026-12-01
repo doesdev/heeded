@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::consts::{HANDOFF, JOURNAL};
-use crate::git::{common_of, git, root_of};
-use crate::notes::{notes_of, private_of};
+use crate::git::{common_of, git, root_and_main, root_of};
+use crate::notes::place_of;
 use crate::paths::{clean, within};
 
 pub const SECTIONS: [&str; 4] = ["Did", "Did not", "Open", "Next"];
@@ -32,6 +32,19 @@ pub struct Snapshot {
     pub tree: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub side: Option<Side>,
+    /// In a linked worktree: the stream it is, and the branch it is on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// The project's own handoff, which a stream reads and never writes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trunk: Option<String>,
+    /// The checkout whose marker is in force, and the repo's main one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stamp: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub main: Option<String>,
 }
 
 /// FNV-1a, 64 bits, as hex: stable across builds, which a stored
@@ -64,12 +77,20 @@ fn record(rest: &str, skip: usize) -> (String, String) {
     )
 }
 
-/// HEAD and every changed path from `git status --porcelain=v2 --branch
-/// -z`. A rename or copy carries its original path in the next field.
-pub fn read_status(status: &str) -> (String, Vec<(String, String)>) {
+/// What `git status --porcelain=v2 --branch -z` says: HEAD, the branch
+/// it is on, and every changed path.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Status {
+    pub head: String,
+    pub branch: Option<String>,
+    pub paths: Vec<(String, String)>,
+}
+
+/// A rename or copy carries its original path in the next field. A
+/// detached HEAD is on no branch.
+pub fn read_status(status: &str) -> Status {
     let mut fields = status.split('\0').filter(|field| !field.is_empty());
-    let mut head = String::new();
-    let mut paths = Vec::new();
+    let mut read = Status::default();
 
     while let Some(field) = fields.next() {
         let (kind, rest) = field.split_once(' ').unwrap_or((field, ""));
@@ -77,48 +98,54 @@ pub fn read_status(status: &str) -> (String, Vec<(String, String)>) {
         match kind {
             "#" => {
                 if let Some(oid) = rest.strip_prefix("branch.oid ") {
-                    head = oid.to_string();
+                    read.head = oid.trim().to_string();
+                }
+                if let Some(name) = rest.strip_prefix("branch.head ") {
+                    read.branch = Some(name.trim().to_string()).filter(|name| name != "(detached)");
                 }
             }
-            "1" => paths.push(record(rest, 7)),
+            "1" => read.paths.push(record(rest, 7)),
             "2" => {
-                paths.push(record(rest, 8));
+                read.paths.push(record(rest, 8));
                 fields.next();
             }
-            "u" => paths.push(record(rest, 9)),
-            "?" => paths.push(("??".to_string(), rest.to_string())),
+            "u" => read.paths.push(record(rest, 9)),
+            "?" => read.paths.push(("??".to_string(), rest.to_string())),
             _ => {}
         }
     }
 
-    (head, paths)
+    read
 }
 
-/// HEAD, and one fingerprint of every changed file, leaving out `ours` and
-/// any nested repo that shows up as a whole folder. One git call.
-pub fn head_and_tree(root: &Path, ours: &[String]) -> Option<(String, String)> {
-    let status = git(
+/// The status of the checkout at `root`. One git call.
+pub fn status_of(root: &Path) -> Option<Status> {
+    git(
         root,
         &["status", "--porcelain=v2", "--branch", "-z", "-uall"],
-    )?;
-    let (head, paths) = read_status(&status);
-    let entries: Vec<_> = paths
-        .into_iter()
+    )
+    .map(|status| read_status(&status))
+}
+
+/// One fingerprint of every changed file, leaving out `ours` and any
+/// nested repo that shows up as a whole folder.
+pub fn tree_of(root: &Path, status: &Status, ours: &[String]) -> String {
+    let entries: Vec<_> = status
+        .paths
+        .iter()
         .filter(|(_, file)| !ours.contains(file) && !file.ends_with('/'))
-        .map(|(xy, file)| json!([xy, file, hash_file(&root.join(&file))]))
+        .map(|(xy, file)| json!([xy, file, hash_file(&root.join(file))]))
         .collect();
 
-    Some((
-        head.trim().to_string(),
-        fingerprint(json!(entries).to_string().as_bytes()),
-    ))
+    fingerprint(json!(entries).to_string().as_bytes())
 }
 
 /// One fingerprint of HEAD and every changed file.
 pub fn hash_tree(root: &Path, ours: &[String]) -> Option<String> {
-    let (head, tree) = head_and_tree(root, ours)?;
+    let status = status_of(root)?;
+    let tree = tree_of(root, &status, ours);
 
-    Some(fingerprint(format!("{head} {tree}").as_bytes()))
+    Some(fingerprint(format!("{} {tree}", status.head).as_bytes()))
 }
 
 /// Did HEAD move onto commits that hold more than `ours`. Committing the
@@ -183,36 +210,47 @@ pub fn project_side(dir: &Path) -> Side {
     side(&root_of(dir))
 }
 
-/// Where a session that starts in `cwd` keeps its notes: a worktree of the
-/// project that is stamped itself, so its branch carries its own handoff.
-/// `None` means the project. A worktree with no marker of its own (the
-/// marker is hidden) shares the project's.
+/// The linked worktree a session that starts in `cwd` is kept in: every
+/// one is a stream with a handoff of its own. `None` means the project's
+/// main checkout, or a folder that is no part of the project's repo.
 pub fn checkout_of(dir: &Path, cwd: Option<&str>) -> Option<PathBuf> {
-    let root = root_of(dir);
-    let side = other_worktree(dir, &root, cwd)?;
+    let at = cwd.map_or_else(|| clean(dir), |cwd| clean(Path::new(cwd)));
+    let (root, main) = root_and_main(&at);
+    let main = main.filter(|main| *main != root)?;
+    // git's own paths on both sides: the project's folder as we were given
+    // it may be the same place by another name
+    let ours = at == clean(dir) || root_and_main(dir).1? == main;
 
-    notes_of(&side).ok().flatten().map(|_| side)
+    ours.then_some(root)
 }
 
 pub fn snapshot(dir: &Path, cwd: Option<&str>) -> Result<Snapshot, String> {
-    let root: PathBuf = root_of(dir);
-    let notes = notes_of(&root)?;
-    let private = private_of(&root)?;
-    let file = private.as_ref().map(|private| private.join(HANDOFF));
-    let journal = private.as_ref().map(|private| private.join(JOURNAL));
+    let (root, main) = root_and_main(dir);
+    let status = status_of(&root);
+    let branch = status.as_ref().and_then(|status| status.branch.clone());
+    let place = place_of(&root, main.as_deref(), branch.as_deref())?;
+    let in_home = |name: &str| place.home.as_ref().map(|home| home.join(name));
+    let file = in_home(HANDOFF);
     let show = |path: &Option<PathBuf>| path.as_ref().map(|path| path.display().to_string());
+    let trunk = place.base.as_ref().map(|base| base.join(HANDOFF));
     let mut now = Snapshot {
         handoff: file.as_ref().and_then(|file| hash_file(file)),
         side: side_of(dir, &root, cwd),
-        notes: show(&notes),
+        notes: show(&place.notes),
         file: show(&file),
-        journal: show(&journal),
+        journal: show(&in_home(JOURNAL)),
+        trunk: show(&trunk).filter(|_| place.stream.is_some()),
+        stamp: show(&place.stamp),
+        main: show(&main),
+        branch: branch.filter(|_| place.stream.is_some()),
+        stream: place.stream,
         root: root.display().to_string(),
         ..Snapshot::default()
     };
-    let (head, tree) = head_and_tree(&root, &ours_of(&now)).unzip();
-    now.head = head;
-    now.tree = tree;
+    if let Some(status) = status {
+        now.tree = Some(tree_of(&root, &status, &ours_of(&now)));
+        now.head = Some(status.head);
+    }
 
     Ok(now)
 }
@@ -292,20 +330,24 @@ mod tests {
 
         assert_eq!(
             read_status(&status),
-            (
-                "abc123".to_string(),
-                vec![
+            Status {
+                head: "abc123".to_string(),
+                branch: Some("main".to_string()),
+                paths: vec![
                     pair(".M", "b/c d.txt"),
                     pair("R.", "new.txt"),
                     pair("UU", "both.txt"),
                     pair("??", "a.txt"),
                     pair("??", "nested/"),
                 ]
-            )
+            }
         );
         assert_eq!(
-            read_status("# branch.oid (initial)\0"),
-            ("(initial)".to_string(), vec![])
+            read_status("# branch.oid (initial)\0# branch.head (detached)\0"),
+            Status {
+                head: "(initial)".to_string(),
+                ..Status::default()
+            }
         );
     }
 

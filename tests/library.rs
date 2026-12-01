@@ -6,7 +6,7 @@ use std::path::Path;
 
 use common::*;
 use heeded::harness::{Claude, Cursor, Event, Harness, Outcome};
-use heeded::notes::{notes_of, private_of};
+use heeded::notes::{Place, notes_of, place_of, private_of, project_of, slug};
 use heeded::settings::{defaults, directives_of, settings_for};
 use heeded::snapshot::snapshot;
 use serde_json::{Value, json};
@@ -132,6 +132,136 @@ fn private_of_falls_back_to_the_notes_and_refuses_a_broken_one() {
 }
 
 #[test]
+fn place_of_keeps_a_worktrees_handoff_apart_from_the_projects() {
+    let lab = Lab::new("place");
+    let hidden = "{ \"notes\": \".heeded\" }\n";
+    let apart = "{ \"notes\": \"docs\", \"privateNotes\": \".private\" }\n";
+    let stream = |base: &Path, name: &str| Some(base.join("streams").join(name));
+
+    // the main checkout, whatever branch it is on, keeps the project's
+    let main = lab.dir("main");
+    write(&main, MARKER, hidden);
+    write(&main, HANDOFF, "# Handoff\n");
+    let own = main.join(".heeded");
+    let project = Place {
+        stamp: Some(main.clone()),
+        notes: Some(own.clone()),
+        base: Some(own.clone()),
+        home: Some(own.clone()),
+        stream: None,
+    };
+    assert_eq!(place_of(&main, None, None).unwrap(), project);
+    assert_eq!(
+        place_of(&main, Some(&main), Some("feature")).unwrap(),
+        project
+    );
+
+    // a worktree the marker never reached is kept in the main checkout
+    let bare = lab.dir("bare");
+    assert_eq!(
+        place_of(&bare, Some(&main), Some("feature/x")).unwrap(),
+        Place {
+            home: stream(&own, "feature-x"),
+            stream: Some("feature-x".into()),
+            ..project.clone()
+        }
+    );
+    // on no branch, it is named for its folder
+    let named = place_of(&bare, Some(&main), None).unwrap().stream.unwrap();
+    assert!(named.starts_with("bare-"), "{named}");
+
+    // one whose branch carries the notes keeps its handoff with them
+    let carried = lab.dir("carried");
+    write(&carried, MARKER, hidden);
+    write(&carried, HANDOFF, "# Handoff\n");
+    let theirs = carried.join(".heeded");
+    assert_eq!(
+        place_of(&carried, Some(&main), Some("side")).unwrap(),
+        Place {
+            stamp: Some(carried.clone()),
+            notes: Some(theirs.clone()),
+            base: Some(theirs.clone()),
+            home: stream(&theirs, "side"),
+            stream: Some("side".into()),
+        }
+    );
+
+    // private notes are only in the main checkout: the worktree has the
+    // marker and the tracked notes, and its handoff is kept over there
+    let first = lab.dir("first");
+    write(&first, MARKER, apart);
+    write(&first, ".private/handoff.md", "# Handoff\n");
+    let tree = lab.dir("tree");
+    write(&tree, MARKER, apart);
+    let private = first.join(".private");
+    assert_eq!(
+        place_of(&tree, Some(&first), Some("side")).unwrap(),
+        Place {
+            stamp: Some(tree.clone()),
+            notes: Some(tree.join("docs")),
+            base: Some(private.clone()),
+            home: stream(&private, "side"),
+            stream: Some("side".into()),
+        }
+    );
+
+    // with no stamped checkout either side there is nowhere to keep one
+    let unmarked = lab.dir("unmarked");
+    assert_eq!(
+        place_of(&bare, Some(&unmarked), Some("side")).unwrap(),
+        Place::default()
+    );
+    assert!(place_of(&lab.dir("broken-own"), Some(&main), None).is_ok());
+}
+
+#[test]
+fn project_of_finds_the_marker_above_or_in_the_main_checkout() {
+    let lab = Lab::new("project");
+    let main = lab.repo(true);
+    let inside = main.join("lib").join("deep");
+    std::fs::create_dir_all(&inside).unwrap();
+
+    assert_eq!(project_of(&main), Some(main.clone()));
+    assert_eq!(project_of(&inside), Some(main.clone()));
+    assert_eq!(project_of(&lab.repo(false)), None);
+    assert_eq!(project_of(&lab.dir("nowhere")), None);
+
+    // a linked worktree beside the repo, which a hidden marker never reaches
+    git(&main, &["rm", "-q", "--cached", MARKER]);
+    git(&main, &["commit", "-q", "-m", "Hide the marker"]);
+    let tree = lab.dir("beside");
+    let at = tree.display().to_string();
+    git(&main, &["worktree", "add", "-q", "-b", "side", &at]);
+    assert!(!tree.join(MARKER).exists());
+    assert_eq!(project_of(&tree), Some(main.clone()));
+    std::fs::create_dir_all(tree.join("lib")).unwrap();
+    assert_eq!(project_of(&tree.join("lib")), Some(main.clone()));
+
+    // a worktree of a repo that never opted in belongs to nothing
+    let plain = lab.repo(false);
+    let other = lab.dir("other");
+    let at = other.display().to_string();
+    git(&plain, &["worktree", "add", "-q", "-b", "side", &at]);
+    assert_eq!(project_of(&other), None);
+}
+
+#[test]
+fn slug_makes_a_folder_name_of_a_branch_name() {
+    let cases = [
+        ("feature/side", "feature-side"),
+        ("claude/a_b.c-1", "claude-a_b.c-1"),
+        ("../up", "up"),
+        ("a b", "a-b"),
+        ("", "stream"),
+        ("///", "stream"),
+    ];
+
+    for (branch, folder) in cases {
+        assert_eq!(slug(branch), folder, "{branch}");
+    }
+}
+
+#[test]
 fn settings_layer_the_repo_over_the_user_over_the_defaults() {
     let lab = Lab::new("settings");
     let home = lab.tmp.join("home-1");
@@ -212,8 +342,10 @@ fn env(pairs: Vars) -> impl Fn(&str) -> Option<String> {
 
 #[test]
 fn the_claude_adapter_turns_its_hook_input_into_a_common_event() {
-    let input =
-        json!({ "session_id": "s", "cwd": "/in", "tool_name": "Edit", "tool_input": { "a": 1 } });
+    let input = json!({
+        "session_id": "s", "cwd": "/in", "tool_name": "Edit", "tool_use_id": "t1",
+        "tool_input": { "a": 1 }
+    });
     let cases: [(&str, Vars, Option<&str>, &str); 7] = [
         ("SessionStart", &[], Some("start"), "/in"),
         ("UserPromptSubmit", &[], Some("prompt"), "/in"),
@@ -241,6 +373,7 @@ fn the_claude_adapter_turns_its_hook_input_into_a_common_event() {
                 cwd: Some("/in".into()),
                 agent: None,
                 tool: Some("Edit".into()),
+                call: Some("t1".into()),
                 input: json!({ "a": 1 }),
             },
             "{name}"

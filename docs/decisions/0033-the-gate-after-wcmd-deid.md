@@ -1,7 +1,7 @@
 # 0033: The gate after wcmd-deid
 
 Date: 2026-10-16T21:04Z
-Status: accepted
+Status: amended by 0035
 Proposed by: model (the wcmd-deid session's report on 0.15.0, Opus 5.5)
 Ratified by: claude-opus-5-5
 

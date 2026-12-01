@@ -41,6 +41,9 @@ pub struct State {
     pub sides: BTreeMap<String, Option<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checkout: Option<String>,
+    /// Has this session been told it shares its checkout.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub warned: bool,
 }
 
 pub fn open(now: &Snapshot) -> State {
@@ -106,16 +109,19 @@ pub fn to_move(tool: &str, input: &Value, root: &str) -> Entry {
 /// Compares a snapshot with the last one; a change is one journal entry.
 /// `now.side` is a worktree a subagent is in: work there is this
 /// session's too. `moved` is HEAD moving onto commits with work in them.
+/// A checkout that changed branch has another stream's handoff: a
+/// different file is neither a write to the old one nor its loss.
 pub fn track(state: &State, now: &Snapshot, mv: Entry, moved: bool) -> (State, Option<Entry>) {
     let last = &state.last;
-    let wrote = now.handoff.is_some() && now.handoff != last.handoff;
-    let lost = now.handoff.is_none() && last.handoff.is_some();
+    let same = now.file == last.file;
+    let wrote = same && now.handoff.is_some() && now.handoff != last.handoff;
+    let lost = same && now.handoff.is_none() && last.handoff.is_some();
     let aside = now
         .side
         .as_ref()
         .is_some_and(|side| state.sides.get(&side.root) != Some(&side.tree));
     let worked = lost || now.tree != last.tree || moved || aside;
-    let stamped = state.stamped || wrote;
+    let stamped = state.stamped || wrote || (!same && now.handoff.is_some());
     let mut next = State {
         stamped,
         last: now.clone(),
@@ -243,21 +249,73 @@ before stopping, unless the owner asked for this repo to opt out."
     }
 }
 
+const RECORDS: &str = "decisions/ holds one record per decision; `heeded decision \"<title>\"` \
+starts the next one, numbered past every branch's.";
+
 pub fn notes_note(notes: &str, private: Option<&str>, oracle: &str) -> String {
     let Some(private) = private else {
         return format!(
             "heeded: this repo's working notes are in {notes}. Before anything else read \
 handoff.md there (what the last session did and left open) and plan.md (current \
-intent). decisions/ holds one record per decision. `{oracle}` is the oracle."
+intent). {RECORDS} `{oracle}` is the oracle."
         );
     };
 
     format!(
         "heeded: this repo's working notes are in {notes}, its private notes in {private}. \
 Before anything else read handoff.md in the private notes (what the last session did and \
-left open) and plan.md in the notes (current intent). decisions/ holds one record per \
-decision. The private notes never go into git; what must not be published goes there. \
-`{oracle}` is the oracle."
+left open) and plan.md in the notes (current intent). {RECORDS} The private notes never go \
+into git; what must not be published goes there. `{oracle}` is the oracle."
+    )
+}
+
+/// What a session in a linked worktree is told in place of `notes_note`:
+/// which handoff is its own, and that the project's is only to be read.
+pub fn stream_note(now: &Snapshot, fresh: bool, oracle: &str) -> String {
+    let said = |text: &Option<String>| text.clone().unwrap_or_default();
+    let (name, file) = (said(&now.stream), said(&now.file));
+    let on = match &now.branch {
+        Some(branch) => format!("on branch {branch}"),
+        None => "on no branch".to_string(),
+    };
+    let first = if fresh {
+        format!(
+            "No session has handed off here yet: {file} is a blank heeded just wrote. \
+Before anything else read {} for where the project stood when this stream began",
+            said(&now.trunk)
+        )
+    } else {
+        format!(
+            "Before anything else read {file} (what the last session of this stream did \
+and left open)"
+        )
+    };
+
+    format!(
+        "heeded: this checkout is a stream of its own, `{name}`, {on}: one line of work, \
+with its own handoff, beside whatever else is under way in this repo. {first}, and plan.md \
+in {} (current intent). Write this stream's handoff and never the project's ({}); that one \
+is the main checkout's, and takes this stream's open ends when its branch is merged. \
+{RECORDS} `{oracle}` is the oracle.",
+        said(&now.notes),
+        said(&now.trunk)
+    )
+}
+
+/// Said once to a session that shares its checkout with one at work.
+pub fn shared_note(others: &[String]) -> String {
+    let who: Vec<String> = others
+        .iter()
+        .map(|id| id.chars().take(8).collect())
+        .collect();
+
+    format!(
+        "heeded: another session ({}) is at work in this checkout right now. Two sessions \
+changing one checkout cannot tell their work apart, and neither can trust the oracle's \
+answer. Reading here is fine. To change anything, do it in a worktree of your own (`git \
+worktree add <folder> -b <branch>`, or Claude Code's `--worktree`): each worktree is a \
+stream with its own handoff, and `heeded streams` lists them.",
+        who.join(", ")
     )
 }
 

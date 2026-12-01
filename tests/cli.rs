@@ -179,6 +179,7 @@ fn init_keeps_the_private_notes_apart_and_out_of_git() {
         status(&repo),
         [
             MARKER,
+            "docs/.gitattributes",
             "docs/.gitignore",
             "docs/decisions/README.md",
             "docs/plan.md",
@@ -349,6 +350,155 @@ fn moves_lists_what_is_owed_with_the_time_and_the_file() {
             .ends_with("written:\n- Edit two.txt\n- Bash Commit it\n")
     );
     assert!(!owed.stdout.contains("one.txt"));
+}
+
+#[test]
+fn streams_lists_each_line_of_work_until_it_is_folded_in_and_dropped() {
+    let lab = Lab::new("streams");
+    let repo = lab.repo(false);
+    assert_eq!(lab.bin(&repo, &["init"]).status, 0);
+    let main = lab.session(&repo, "main");
+    main.start();
+    let none = lab.bin(&repo, &["streams"]).stdout;
+    assert!(none.contains(&format!("Main checkout: {}", repo.display())));
+    assert!(none.contains(&format!("  Handoff: {}", native(&repo, HANDOFF))));
+    assert!(none.contains("No streams."));
+
+    let side = lab.stream(&repo, "side", "side");
+    let other = lab.stream(&repo, "other", "other");
+    let home = repo.join(".heeded/streams/side");
+    let handoff = home.join("handoff.md");
+    let commit = |at: &Path, message: &str| {
+        git(at, &["add", "-A"]);
+        git(at, &["commit", "-q", "-m", message]);
+    };
+    side.start();
+    other.start();
+    side.edit("lib/side.js", "side\n");
+    side.edit("shared.txt", "side\n");
+    other.edit("shared.txt", "other\n");
+    write(&repo, "main.txt", "main\n");
+    commit(&repo, "Main work");
+
+    let board = lab.bin(&side.tree, &["streams"]).stdout;
+    assert!(board.contains(&format!("- side: branch side, in {}", side.tree.display())));
+    assert!(board.contains(&format!(
+        "  Handoff: {} (last session: none yet",
+        handoff.display()
+    )));
+    assert!(board.contains("2 moves since, the newest at 20"));
+    assert!(board.contains("  Changed, and not in the main checkout (2): lib/side.js, shared.txt"));
+    assert!(board.contains("Changed in more than one place:\n- shared.txt: other, side"));
+    assert!(!board.contains("main.txt"));
+    assert!(!board.contains("Done with"));
+
+    let early = lab.bin(&repo, &["streams", "--drop", "side"]);
+    assert_eq!(early.status, 1);
+    assert!(early.stderr.contains("is not done with"));
+    assert!(
+        lab.bin(&repo, &["streams", "--drop", "nope"])
+            .stderr
+            .contains("No stream")
+    );
+
+    // its branch merged, the main checkout is asked to take in what it left
+    side.edit(
+        handoff.to_str().unwrap(),
+        "# Handoff\n\nLast session: 2026-12-01T10:00Z (test)\n",
+    );
+    commit(&side.tree, "Side work");
+    git(&repo, &["merge", "-q", "--no-edit", "side"]);
+    let fold = format!(
+        "`side`: its branch is merged into the main checkout's. Read {}, carry",
+        handoff.display()
+    );
+    let board = lab.bin(&repo, &["streams"]).stdout;
+    assert!(board.contains(&format!("  Done with: {fold}")));
+    assert!(board.contains("(last session: 2026-12-01T10:00Z (test)), no moves since"));
+    // what side changed is now the main checkout's, and other's to meet
+    assert!(
+        board.contains("Changed in more than one place:\n- shared.txt: other, the main checkout")
+    );
+    let owed = lab.bin(&repo, &["moves"]).stdout;
+    assert!(owed.contains(&format!(
+        "Streams done with, to fold into this handoff:\n- {fold}"
+    )));
+    assert!(lab.session(&repo, "next").start().stdout.contains(&fold));
+    assert!(
+        !lab.bin(&side.tree, &["moves"])
+            .stdout
+            .contains("Streams done with")
+    );
+
+    let dropped = lab.bin(&repo, &["streams", "--drop", "side"]);
+    assert_eq!(dropped.status, 0, "{}", dropped.stderr);
+    assert_eq!(dropped.stdout, format!("removed {}\n", home.display()));
+    assert!(!exists(&home));
+    let board = lab.bin(&repo, &["streams"]).stdout;
+    assert!(!board.contains("- side:"));
+    assert!(board.contains("- other: branch other"));
+    assert!(
+        !lab.bin(&repo, &["moves"])
+            .stdout
+            .contains("Streams done with")
+    );
+
+    // a stream whose worktree and branch are gone is done with too
+    let at = other.tree.display().to_string();
+    git(&repo, &["worktree", "remove", "--force", &at]);
+    git(&repo, &["branch", "-q", "-D", "other"]);
+    let board = lab.bin(&repo, &["streams"]).stdout;
+    assert!(board.contains("- other: branch other, which is gone"));
+    assert!(board.contains("  Done with: `other`: its branch is gone."));
+    assert_eq!(lab.bin(&repo, &["streams", "--drop", "other"]).status, 0);
+    assert!(lab.bin(&repo, &["streams"]).stdout.contains("No streams."));
+}
+
+#[test]
+fn decision_takes_the_next_number_past_every_branch_and_worktree() {
+    let lab = Lab::new("decision");
+    let repo = lab.repo(false);
+    assert_eq!(lab.bin(&repo, &["init", "--tracked"]).status, 0);
+    let commit = |at: &Path, message: &str| {
+        git(at, &["add", "-A"]);
+        git(at, &["commit", "-q", "-m", message]);
+    };
+    commit(&repo, "Stamp");
+    let made = |at: &Path, title: &str| {
+        let ran = lab.bin(at, &["decision", title]);
+        assert_eq!(ran.status, 0, "{}", ran.stderr);
+        ran.stdout.trim().to_string()
+    };
+    let record = |at: &Path, name: &str| native(at, &format!(".heeded/decisions/{name}"));
+
+    let first = made(&repo, "The First: thing!");
+    assert_eq!(
+        first,
+        format!("created {}", record(&repo, "0001-the-first-thing.md"))
+    );
+    let text = read(&repo.join(".heeded/decisions/0001-the-first-thing.md"));
+    assert!(text.starts_with("# 0001: The First: thing!\n\nDate: 20"));
+    assert!(text.contains("Z\nStatus: accepted\n\n## Context\n\n## Decision\n\n## Consequences\n"));
+    commit(&repo, "Record 0001");
+
+    // a record committed on a branch nobody has checked out
+    git(&repo, &["checkout", "-q", "-b", "away"]);
+    write(&repo, ".heeded/decisions/0007-far-ahead.md", "# 0007\n");
+    commit(&repo, "Record 0007");
+    git(&repo, &["checkout", "-q", "-"]);
+    assert!(!exists(&repo.join(".heeded/decisions/0007-far-ahead.md")));
+    assert!(made(&repo, "After the branch").ends_with("0008-after-the-branch.md"));
+
+    // and one not committed yet, in another worktree
+    let side = lab.stream(&repo, "side", "side");
+    assert!(
+        made(&side.tree, "In the stream").ends_with(&record(&side.tree, "0009-in-the-stream.md"))
+    );
+    assert!(made(&repo, "Back in main").ends_with("0010-back-in-main.md"));
+
+    let empty = lab.bin(&repo, &["decision", "!!"]);
+    assert_eq!(empty.status, 1);
+    assert!(empty.stderr.contains("heeded decision <title>"));
 }
 
 #[test]

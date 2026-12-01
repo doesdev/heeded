@@ -194,6 +194,19 @@ impl Lab {
         }
     }
 
+    /// A linked worktree of `repo` on a new branch, under the folder
+    /// Claude Code keeps its own in, with a session whose cwd it is.
+    pub fn stream(&self, repo: &Path, id: &str, branch: &str) -> Stream<'_> {
+        let tree = repo.join(".claude").join("worktrees").join(id);
+        let at = tree.display().to_string();
+        git(repo, &["worktree", "add", "-q", "-b", branch, &at]);
+
+        Stream {
+            session: self.session(repo, id),
+            tree,
+        }
+    }
+
     /// A new repo with a session already started in it.
     pub fn started(&self, stamped: bool) -> Session<'_> {
         let repo = self.repo(stamped);
@@ -236,6 +249,25 @@ impl Session<'_> {
         )
     }
 
+    /// A tool call as Claude Code brackets it: the hook before, the work,
+    /// the hook after, both carrying the call's id.
+    pub fn call(&self, id: &str, tool: &str, input: Value, run: impl FnOnce()) -> Ran {
+        let event = json!({ "tool_name": tool, "tool_use_id": id, "tool_input": input });
+
+        self.hook("PreToolUse", event.clone());
+        run();
+        self.hook("PostToolUse", event)
+    }
+
+    /// A bracketed edit of `file`.
+    pub fn writes(&self, id: &str, file: &str, text: &str) -> Ran {
+        let path = self.repo.join(file).display().to_string();
+
+        self.call(id, "Edit", json!({ "file_path": path }), || {
+            write(&self.repo, file, text)
+        })
+    }
+
     pub fn start(&self) -> Ran {
         self.hook("SessionStart", json!({}))
     }
@@ -250,6 +282,54 @@ impl Session<'_> {
 
     pub fn journal(&self) -> Vec<Value> {
         journal(&self.repo.join(JOURNAL))
+    }
+}
+
+/// A session kept in a linked worktree: the harness still calls the main
+/// checkout the project, and the worktree is where its events happen.
+pub struct Stream<'a> {
+    pub session: Session<'a>,
+    pub tree: PathBuf,
+}
+
+impl Stream<'_> {
+    pub fn hook(&self, event: &str, extra: Value) -> Ran {
+        let mut input = json!({ "cwd": self.tree.display().to_string() });
+        if let Value::Object(extra) = extra {
+            input.as_object_mut().unwrap().extend(extra);
+        }
+
+        self.session.hook(event, input)
+    }
+
+    /// Writes `file`, which is relative to the worktree unless absolute.
+    pub fn edit(&self, file: &str, text: &str) -> Ran {
+        let path = self.tree.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, text).unwrap();
+
+        self.hook(
+            "PostToolUse",
+            json!({ "tool_name": "Write", "tool_input": { "file_path": path.display().to_string() } }),
+        )
+    }
+
+    pub fn bash(&self, description: &str, run: impl FnOnce()) -> Ran {
+        run();
+        let input = json!({ "command": "do-it", "description": description });
+
+        self.hook(
+            "PostToolUse",
+            json!({ "tool_name": "Bash", "tool_input": input }),
+        )
+    }
+
+    pub fn start(&self) -> Ran {
+        self.hook("SessionStart", json!({}))
+    }
+
+    pub fn stop(&self) -> Ran {
+        self.hook("Stop", json!({}))
     }
 }
 
@@ -277,6 +357,7 @@ pub fn pair(tool: &str, what: &str) -> (String, String) {
 
 pub fn stamped_in(notes: &str) -> Vec<String> {
     let files = [
+        ".gitattributes",
         ".gitignore",
         "decisions/README.md",
         "handoff.md",
