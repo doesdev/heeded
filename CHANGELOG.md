@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-01
+
 ### Added
 
 - `/heeded:stream <branch>` starts a line of work from a session in
