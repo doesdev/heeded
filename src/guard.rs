@@ -7,10 +7,10 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use crate::commit::{
-    CHANGELOG, Identity, attribution_problem, changelog_owed, classify, identity_problem,
-    scan_diff, secret_file, secret_in, stages, target_of,
+    CHANGELOG, Identity, attribution_problem, changelog_owed, classify, fetches_namesake,
+    identity_problem, scan_diff, secret_file, secret_in, stages, target_of,
 };
-use crate::consts::MARKER;
+use crate::consts::{MARKER, REPO};
 use crate::git::{git, root_and_common};
 use crate::harness::{Event, Outcome};
 use crate::notes::{apart_of, notes_of, project_of};
@@ -315,6 +315,16 @@ the main session will ask."
             .get("command")
             .and_then(Value::as_str)
             .unwrap_or("");
+        if fetches_namesake(command) {
+            return Outcome::deny(format!(
+                "heeded: this would fetch a package named heeded from a registry. heeded is \
+never installed from one: the package of that name on npm is a different project, and one \
+on any other registry is not this tool either. It could put someone else's program where \
+this repo's hooks expect heeded. heeded comes only from {REPO} (its releases, or `cargo \
+install --path` in a checkout). If the command is missing, stop and tell the owner."
+            ));
+        }
+
         let acts = classify(command);
         if acts.is_empty() {
             return Outcome::default();

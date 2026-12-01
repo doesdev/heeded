@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## [0.18.1] - 2026-12-01
+
+### Added
+
+- A stamped repo's `.heeded.json` now says what heeded is and where it
+  comes from, so a session that meets the file without the plugin is
+  not left to look the name up. heeded is not on npm; the package of
+  that name there is a different project. Run `heeded init` again in a
+  repo stamped earlier to add the line to its marker.
+- In a stamped repo, a command that would fetch a package named heeded
+  from a registry (`npm`, `npx`, `pnpm`, `yarn`, `bun`, `cargo`, `pip`
+  and the like) is refused, with where heeded really comes from.
+
 ## [0.18.0] - 2026-12-01
 
 ### Added

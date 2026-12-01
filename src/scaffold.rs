@@ -3,7 +3,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use crate::consts::{HANDOFF, MARKER, NOTES};
+use crate::consts::{ABOUT, HANDOFF, MARKER, NOTES};
 use crate::git::git;
 use crate::notes::{notes_of, private_of};
 use crate::paths::{resolve, within};
@@ -40,7 +40,8 @@ pub struct Stamped {
     pub check: bool,
 }
 
-// never overwrites: a second run, or a repo with its own files, loses nothing
+// never overwrites: a second run, or a repo with its own files, loses nothing.
+// (An older marker gains its `about` line, and keeps everything else.)
 fn create(dest: &Path, text: &str) -> Result<&'static str, String> {
     if let Some(dir) = dest.parent() {
         std::fs::create_dir_all(dir).map_err(|ex| format!("{}: {ex}", dir.display()))?;
@@ -110,6 +111,44 @@ fn hide(root: &Path, patterns: &[String]) -> Result<Vec<(PathBuf, &'static str)>
     Ok(vec![(file, "updated")])
 }
 
+/// A marker's settings with what heeded is said first, unless it already
+/// says something of its own there.
+pub fn described(marker: serde_json::Value) -> serde_json::Value {
+    let serde_json::Value::Object(own) = marker else {
+        return marker;
+    };
+    if own.contains_key("about") {
+        return serde_json::Value::Object(own);
+    }
+
+    let mut told = serde_json::Map::new();
+    told.insert("about".into(), ABOUT.into());
+    told.extend(own);
+
+    serde_json::Value::Object(told)
+}
+
+// the one thing added to a marker that is already there: an older one
+// does not say what heeded is, and a session with no plugin would guess
+fn describe(marker: &Path) -> Result<bool, String> {
+    let read = std::fs::read_to_string(marker).map_err(|ex| format!("{}: {ex}", marker.display()));
+    let Ok(old) = serde_json::from_str::<serde_json::Value>(&read?) else {
+        return Ok(false);
+    };
+    let new = described(old.clone());
+    if new == old {
+        return Ok(false);
+    }
+
+    let text = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&new).unwrap_or_default()
+    );
+    std::fs::write(marker, text).map_err(|ex| format!("{}: {ex}", marker.display()))?;
+
+    Ok(true)
+}
+
 /// An existing marker wins over the notes folder asked for, and only what
 /// this run created is hidden: what was already there is the repo's choice.
 /// A `package.json` is only stamped while the oracle is `npm run check`.
@@ -127,9 +166,12 @@ pub fn scaffold(
     }
     let text = format!(
         "{}\n",
-        serde_json::to_string_pretty(&wanted).unwrap_or_default()
+        serde_json::to_string_pretty(&described(wanted)).unwrap_or_default()
     );
-    let marked = create(&marker, &text)?;
+    let marked = match create(&marker, &text)? {
+        "kept" if describe(&marker)? => "updated",
+        did => did,
+    };
     let notes = notes_of(root)?.unwrap_or_else(|| root.join(NOTES));
     let private = private_of(root)?.unwrap_or_else(|| notes.clone());
     let apart = private != notes;

@@ -35,6 +35,13 @@ one you have. The plugin's hooks and
 skills call it by name, so both must be installed, and a new build
 of the binary takes effect in the next tool call.
 
+heeded is not on npm, or on any other package registry. The npm
+package of that name is a different project, and nothing here
+installs from it. A stamped repo's `.heeded.json` says so in its
+`about` line, for a session that meets the file with no plugin to
+explain it, and in a stamped repo a command that would fetch a
+package named heeded from a registry is refused.
+
 To update, run `heeded update`. When a newer release is out it
 downloads the binary for your machine, checks it against
 `SHA256SUMS` and that it runs, swaps it in, then runs `claude plugin
@@ -66,10 +73,15 @@ A repo opts in with a `.heeded.json` at its root, which says where
 its working notes live:
 
 ```json
-{ "notes": ".heeded" }
+{
+  "about": "This file opts the repo in to heeded ... never installed from npm ...",
+  "notes": ".heeded"
+}
 ```
 
-`heeded init` writes that, the folder it names, and a
+`about` says what heeded is and where it comes from. `heeded init`
+adds it to a marker that has none, which is the one change it makes
+to a file that is already there. `heeded init` writes the marker, the folder it names, and a
 `package.json` with a failing `check` script if the repo has no
 `package.json`. It touches nothing else.
 

@@ -13,7 +13,7 @@ use crate::journal::{Journal, since_handoff};
 use crate::notes::{notes_of, place_of};
 use crate::paths::{resolve, within};
 use crate::rework::{CLASSES, OUTCOMES, check_rework};
-use crate::scaffold::scaffold;
+use crate::scaffold::{described, scaffold};
 use crate::session::listed_values;
 use crate::settings::{defaults, directives_of, oracle_of, read_json, settings_for, user_settings};
 use crate::snapshot::{Snapshot, snapshot};
@@ -49,7 +49,8 @@ fn help_for(topic: &str) -> Option<String> {
   the notes folder it names (default {NOTES}) with handoff.md, plan.md,
   decisions/ and rework.jsonl, and a package.json with a failing check
   script if the repo has none and checks.oracle is npm run check.
-  Never overwrites.
+  Never overwrites. A marker from an older heeded gains an about line
+  that says what heeded is and where it comes from, and keeps the rest.
 
   What it creates is hidden from this clone's git (.git/info/exclude)
   unless --tracked. --notes puts the notes somewhere else, such as a
@@ -551,6 +552,8 @@ fn config(root: &Path, args: &Args) -> Result<(), String> {
         file.display()
     ));
     let next = walk(start, &mut *ask, &mut say, scope_local, &inherited);
+    // a marker says what heeded is; the user's own config has no need to
+    let next = if scope_local { described(next) } else { next };
     write_json(&file, &next)?;
     say(&format!("wrote {}", file.display()));
     in_effect(root);

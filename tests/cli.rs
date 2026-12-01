@@ -5,6 +5,7 @@ mod common;
 use std::path::{Path, PathBuf};
 
 use common::*;
+use heeded::consts::ABOUT;
 use serde_json::json;
 
 fn status(repo: &Path) -> Vec<String> {
@@ -52,8 +53,10 @@ fn init_stamps_an_empty_folder_and_a_second_run_changes_nothing() {
     assert_eq!(lines, expected);
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&read(&dir.join(MARKER))).unwrap(),
-        json!({ "notes": NOTES })
+        json!({ "about": ABOUT, "notes": NOTES })
     );
+    // it is the first thing a session with no plugin reads there
+    assert!(read(&dir.join(MARKER)).starts_with("{\n  \"about\": \"This file opts the repo in"));
     assert_eq!(read(&dir.join(NOTES).join(".gitignore")), "journal.jsonl\n");
     assert_eq!(
         read(&dir.join(HANDOFF)),
@@ -74,6 +77,34 @@ fn init_stamps_an_empty_folder_and_a_second_run_changes_nothing() {
         "# Plan\n\nMine now.\n"
     );
     assert!(!exists(&dir.join("somewhere")));
+
+    // a marker from an older heeded is told what heeded is, and keeps the
+    // rest; one that says something of its own there keeps that too
+    let old = lab.dir("older");
+    write(
+        &old,
+        MARKER,
+        "{ \"notes\": \"n\", \"permission\": { \"commit\": \"allow\" } }\n",
+    );
+    let ran = lab.bin(&old, &["init"]);
+    assert!(ran.stdout.contains(&format!("  updated {MARKER}")));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&read(&old.join(MARKER))).unwrap(),
+        json!({ "about": ABOUT, "notes": "n", "permission": { "commit": "allow" } })
+    );
+    assert!(
+        lab.bin(&old, &["init"])
+            .stdout
+            .contains(&format!("  kept    {MARKER}"))
+    );
+    let own = lab.dir("own-words");
+    write(&own, MARKER, "{ \"about\": \"Ours.\", \"notes\": \"n\" }\n");
+    assert!(
+        lab.bin(&own, &["init"])
+            .stdout
+            .contains(&format!("  kept    {MARKER}"))
+    );
+    assert!(read(&own.join(MARKER)).contains("\"Ours.\""));
 }
 
 #[test]
@@ -170,7 +201,7 @@ fn init_keeps_the_private_notes_apart_and_out_of_git() {
     assert_eq!(ran.status, 0, "{}", ran.stderr);
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&read(&repo.join(MARKER))).unwrap(),
-        json!({ "notes": "docs", "privateNotes": ".private" })
+        json!({ "about": ABOUT, "notes": "docs", "privateNotes": ".private" })
     );
     assert_eq!(read(&repo.join(".private/.gitignore")), "*\n");
     assert!(exists(&repo.join(".private/handoff.md")));
@@ -686,7 +717,10 @@ fn config_global_and_local_write_the_file_from_answers() {
     assert_eq!(local.status, 0, "{}", local.stderr);
     assert_eq!(
         marker,
-        json!({ "notes": NOTES, "permission": { "commit": "ask" }, "directives": { "voice": false } })
+        json!({
+            "about": ABOUT, "notes": NOTES, "permission": { "commit": "ask" },
+            "directives": { "voice": false }
+        })
     );
     assert!(local.stdout.contains("(now inherited: allow)"));
     assert!(local.stdout.contains("\"directives\": []"));
