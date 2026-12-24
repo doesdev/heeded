@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.21.1] - 2026-12-24
+
 ### Changed
 
 - The refusal for a missing `.heeded.json` says which folder it is
