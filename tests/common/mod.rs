@@ -345,6 +345,14 @@ impl Stream<'_> {
     }
 }
 
+/// A handoff in the fixed shape, saying `did`.
+pub fn handed(did: &str) -> String {
+    format!(
+        "# Handoff\n\nLast session: 2026-12-24T07:30Z (test)\n\n## Did\n\n- {did}\n\n\
+## Did not\n\n## Open\n\n## Next\n"
+    )
+}
+
 pub fn journal(file: &Path) -> Vec<Value> {
     std::fs::read_to_string(file)
         .unwrap_or_default()

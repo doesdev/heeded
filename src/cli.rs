@@ -1,4 +1,4 @@
-//! The commands a person types: init, moves, retro, config, update, help.
+//! The commands a person types: init, moves, handoff, retro, config, update, help.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, IsTerminal, Read, Write};
@@ -11,14 +11,14 @@ use crate::consts::{DECISIONS, MARKER, NOTES, ORACLE, REWORK, SETTINGS, home_dir
 use crate::git::{git, root_of, worktrees};
 use crate::journal::{Journal, since_handoff};
 use crate::notes::{notes_of, place_of};
-use crate::paths::{resolve, within};
+use crate::paths::{native, resolve, within};
 use crate::rework::{CLASSES, OUTCOMES, check_rework};
 use crate::scaffold::{described, scaffold};
 use crate::session::{listed_values, stream_note};
 use crate::settings::{
     defaults, directives_of, get_str, oracle_of, read_json, settings_for, user_settings,
 };
-use crate::snapshot::{Snapshot, snapshot};
+use crate::snapshot::{Snapshot, check_handoff, snapshot};
 use crate::streams;
 use crate::update::update;
 use crate::wizard::walk;
@@ -29,6 +29,7 @@ Usage: heeded <command> [dir] [options]
 
   init     stamp a repo
   moves    what changed since the last handoff
+  handoff  write this checkout's handoff
   streams  the lines of work under way, one per worktree
   stream   start a stream in a worktree, land it, or close it unmerged
   decision start the next decision record
@@ -70,6 +71,19 @@ fn help_for(topic: &str) -> Option<String> {
   logged since the handoff was last written. In a linked worktree
   that is the stream's own handoff. In the main checkout it also
   lists the streams that are done with and still to be folded in."
+            .to_string(),
+        "handoff" => "heeded handoff [--from <file>]
+
+  Writes the handoff of the checkout you are in, whole, from a file or
+  from stdin. It is the file heeded moves names: the stream's own in a
+  linked worktree, the project's in the main checkout. It works where
+  an editor's own tools are kept out of the main checkout, which holds
+  a stream's handoff when the notes are hidden or private.
+
+  Refuses text without the fixed shape, or that is what the handoff
+  already says, and then leaves the file as it was. The shape is a
+  # Handoff title, a Last session: line, and the sections Did,
+  Did not, Open and Next."
             .to_string(),
         "streams" => "heeded streams [dir] [--drop <name>]
 
@@ -121,12 +135,16 @@ heeded stream close [name] [--discard]
   left. A stream nobody handed off in leaves the project nothing to
   record."
             .to_string(),
-        "decision" => "heeded decision <title>
+        "decision" => "heeded decision <title> [--from <file>]
 
   Starts the next decision record in the notes of the repo you are
   in: decisions/NNNN-kebab-title.md, dated, in the fixed shape. The
   number is one past the highest in any branch, remote branch or
-  worktree, so that two lines of work never take the same one."
+  worktree, so that two lines of work never take the same one.
+
+  --from takes what goes under the Status line from a file: the
+  sections Context, Decision and Consequences, and any lines before
+  them. Without it they are left blank to fill in."
             .to_string(),
         "retro" => format!(
             "heeded retro [dir] --task <text> --outcome <outcome> --class <class>
@@ -290,6 +308,89 @@ fn moves(root: &Path) -> Result<(), String> {
             println!("- {line}");
         }
     }
+
+    Ok(())
+}
+
+fn text_of(data: Vec<u8>, whence: &str) -> Result<String, String> {
+    let text = String::from_utf8(data)
+        .map_err(|_| format!("{whence} is not UTF-8 text. Save it as UTF-8."))?;
+
+    Ok(text.strip_prefix('\u{feff}').unwrap_or(&text).to_string())
+}
+
+fn text_from(file: &str) -> Result<String, String> {
+    let here = std::env::current_dir().unwrap_or_default();
+    let file = resolve(&here, &native(file));
+    let shown = file.display().to_string();
+    let data = std::fs::read(&file).map_err(|ex| format!("{shown}: {ex}"))?;
+
+    text_of(data, &shown)
+}
+
+// nobody types a handoff at a prompt, so a keyboard gets the help
+fn text_piped() -> Result<String, String> {
+    let mut stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        return Err(help_for("handoff").unwrap_or_default());
+    }
+
+    let mut data = Vec::new();
+    stdin
+        .read_to_end(&mut data)
+        .map_err(|ex| format!("stdin: {ex}"))?;
+
+    text_of(data, "stdin")
+}
+
+fn missing_from(text: &str) -> Vec<&'static str> {
+    check_handoff(text)
+        .into_iter()
+        .map(|problem| match problem {
+            "title" => "`# Handoff` as its first line",
+            "last-session" => "a `Last session: ` line that says when and who",
+            _ => "`## Did`, `## Did not`, `## Open` and `## Next`, in that order, as its only `##` sections",
+        })
+        .collect()
+}
+
+// the one way to write a handoff that no harness's rules on which files
+// its edit tools may touch can bar. It says where to no one: the file is
+// this checkout's own, so a stream cannot write the project's with it
+fn handoff(root: &Path, args: &Args) -> Result<(), String> {
+    if args.positionals.len() > 1 {
+        return Err(help_for("handoff").unwrap_or_default());
+    }
+    let now = stamped(root)?;
+    let file = PathBuf::from(now.file.as_deref().unwrap_or_default());
+    let text = match args.value("from") {
+        Some(from) => text_from(from)?,
+        None => text_piped()?,
+    };
+    let kept = |why: String| format!("Not written, {} is as it was. {why}", file.display());
+
+    let missing = missing_from(&text);
+    if !missing.is_empty() {
+        return Err(kept(format!("The text needs {}.", missing.join("; "))));
+    }
+    // the gate goes by the file changing
+    if std::fs::read_to_string(&file).is_ok_and(|old| old == text) {
+        return Err(kept(
+            "It already says exactly that. To hand off again, bring it up to date, \
+its `Last session:` time included."
+                .to_string(),
+        ));
+    }
+
+    // a stream no session has started in has no folder yet
+    if let Some(stream) = &now.stream {
+        streams::open(&file, stream, now.branch.as_deref(), now.head.as_deref());
+    }
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir).map_err(|ex| format!("{}: {ex}", dir.display()))?;
+    }
+    std::fs::write(&file, text).map_err(|ex| format!("{}: {ex}", file.display()))?;
+    println!("wrote {}", file.display());
 
     Ok(())
 }
@@ -476,12 +577,37 @@ fn kebab(title: &str) -> String {
     words.join("-")
 }
 
-fn decision(root: &Path, title: &str) -> Result<(), String> {
+const RECORD: [&str; 3] = ["## Context", "## Decision", "## Consequences"];
+
+// what goes under a record's Status line
+fn body_from(file: &str) -> Result<String, String> {
+    let text = text_from(file)?.replace("\r\n", "\n");
+    let missing: Vec<&str> = RECORD
+        .into_iter()
+        .filter(|head| !text.lines().any(|line| line.trim_end() == *head))
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "No record made. {file} needs these sections: {}.",
+            missing.join(", ")
+        ));
+    }
+    let text = text.trim();
+    let gap = if text.starts_with('#') { "\n" } else { "" };
+
+    Ok(format!("{gap}{text}\n"))
+}
+
+fn decision(root: &Path, title: &str, from: Option<&str>) -> Result<(), String> {
     let now = stamped(root)?;
     let name = kebab(title);
     if name.is_empty() {
         return Err(help_for("decision").unwrap_or_default());
     }
+    let body = match from {
+        Some(file) => body_from(file)?,
+        None => format!("\n{}\n", RECORD.join("\n\n")),
+    };
 
     let decisions = PathBuf::from(now.notes.unwrap_or_default()).join(DECISIONS);
     // every checkout's folder, for records not committed yet
@@ -504,8 +630,7 @@ fn decision(root: &Path, title: &str) -> Result<(), String> {
     for number in taken + 1..taken + 100 {
         let file = decisions.join(format!("{number:04}-{name}.md"));
         let text = format!(
-            "# {number:04}: {}\n\nDate: {}\nStatus: accepted\n\n## Context\n\n\
-## Decision\n\n## Consequences\n",
+            "# {number:04}: {}\n\nDate: {}\nStatus: accepted\n{body}",
             title.trim(),
             minute(now_ms())
         );
@@ -727,7 +852,7 @@ pub fn run(argv: &[String]) -> Result<(), String> {
     }
     if !matches!(
         name,
-        "init" | "moves" | "streams" | "stream" | "decision" | "retro" | "config"
+        "init" | "moves" | "handoff" | "streams" | "stream" | "decision" | "retro" | "config"
     ) {
         return Err(unknown(name));
     }
@@ -736,9 +861,9 @@ pub fn run(argv: &[String]) -> Result<(), String> {
     }
 
     let here = std::env::current_dir().unwrap_or_default();
-    // a decision's argument is its title, a stream's is what to do: both
-    // are about the checkout you are in
-    let dir = if matches!(name, "decision" | "stream") {
+    // a decision's argument is its title, a stream's is what to do, and a
+    // handoff takes none: all are about the checkout you are in
+    let dir = if matches!(name, "decision" | "stream" | "handoff") {
         None
     } else {
         arg
@@ -748,9 +873,10 @@ pub fn run(argv: &[String]) -> Result<(), String> {
     match name {
         "init" => init(&root, &args),
         "moves" => moves(&root),
+        "handoff" => handoff(&root, &args),
         "streams" => board(&root, &args),
         "stream" => stream(&root, &args),
-        "decision" => decision(&root, arg.unwrap_or_default()),
+        "decision" => decision(&root, arg.unwrap_or_default(), args.value("from")),
         "retro" => retro(&root, &args),
         _ => config(&root, &args),
     }

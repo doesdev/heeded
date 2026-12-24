@@ -14,8 +14,8 @@ use crate::notes::checkout_top;
 use crate::paths::clean;
 use crate::presence::{Calls, Other, Presence};
 use crate::session::{
-    Entry, OUTSIDE, State, UNTRACKED, decide, directives_note, leftover_note, live, notes_note,
-    open, reason_for, shared_note, stream_note, to_move, track,
+    Entry, OUTSIDE, State, UNTRACKED, again_note, decide, directives_note, leftover_note, live,
+    notes_note, open, reason_for, shared_note, stream_note, to_move, track,
 };
 use crate::settings::{directives_of, oracle_of, settings_for};
 use crate::snapshot::{Snapshot, checkout_of, hash_file, moved, ours_of, project_side, snapshot};
@@ -279,7 +279,10 @@ impl Turn<'_> {
             };
         }
 
-        let refusal = reason_for(why, file.unwrap_or("undefined"), &state.pending);
+        let mut refusal = reason_for(why, file.unwrap_or("undefined"), &state.pending);
+        if state.blocks > 0 {
+            refusal = format!("{refusal}\n{}", again_note(MAX_BLOCKS - state.blocks - 1));
+        }
         self.save(&State {
             blocks: state.blocks + 1,
             ..state

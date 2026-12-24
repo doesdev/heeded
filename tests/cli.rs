@@ -858,6 +858,90 @@ fn closing_a_stream_with_tracked_notes_keeps_what_it_handed_off() {
 }
 
 #[test]
+fn handoff_writes_the_checkouts_own_handoff_or_leaves_it_alone() {
+    let lab = Lab::new("handoff-cmd");
+    let repo = lab.repo(false);
+    assert_eq!(lab.bin(&repo, &["init"]).status, 0);
+    let file = repo.join(HANDOFF);
+    let say = |at: &Path, args: &[&str], text: &str| lab.bin_at(&lab.home, at, args, Some(text));
+
+    // from stdin, and from a file named relative to where it is run
+    let wrote = say(&repo, &["handoff"], &handed("one"));
+    assert_eq!(wrote.status, 0, "{}", wrote.stderr);
+    assert_eq!(wrote.stdout, format!("wrote {}\n", native(&repo, HANDOFF)));
+    assert_eq!(read(&file), handed("one"));
+    let drafts = lab.dir("drafts");
+    // Windows PowerShell puts a byte order mark on the files it writes
+    write(&drafts, "draft.md", &format!("\u{feff}{}", handed("two")));
+    let draft = drafts.join("draft.md").display().to_string();
+    assert_eq!(lab.bin(&repo, &["handoff", "--from", &draft]).status, 0);
+    assert_eq!(read(&file), handed("two"));
+    write(&repo, "sub/near.md", &handed("three"));
+    assert_eq!(
+        lab.bin(&repo.join("sub"), &["handoff", "--from", "near.md"])
+            .status,
+        0
+    );
+    assert_eq!(read(&file), handed("three"));
+
+    // anything that is not a handoff leaves the old one as it was
+    let bare = handed("x").replace("Last session: ", "Last: ");
+    let short = handed("x").replace("## Open\n\n", "");
+    let cases: [(&[&str], &str, &str); 7] = [
+        (&["handoff"], "", "`# Handoff` as its first line"),
+        (&["handoff"], &bare, "a `Last session: ` line"),
+        (&["handoff"], &short, "`## Did`, `## Did not`, `## Open`"),
+        (&["handoff"], &handed("three"), "already says exactly that"),
+        (&["handoff", "--from", "nope.md"], "", "nope.md"),
+        (&["handoff", "elsewhere"], &handed("x"), "heeded handoff ["),
+        (&["handoff", "--from"], "", "argument missing"),
+    ];
+    for (args, text, why) in cases {
+        let ran = say(&repo, args, text);
+        assert_eq!(ran.status, 1, "{args:?} {text}");
+        assert!(ran.stderr.contains(why), "{args:?}: {}", ran.stderr);
+        assert_eq!(read(&file), handed("three"));
+    }
+    std::fs::write(drafts.join("wide.md"), b"\xff\xfe#\0").unwrap();
+    let wide = drafts.join("wide.md").display().to_string();
+    assert!(
+        lab.bin(&repo, &["handoff", "--from", &wide])
+            .stderr
+            .contains("not UTF-8")
+    );
+
+    let plain = lab.repo(false);
+    assert!(
+        say(&plain, &["handoff"], &handed("x"))
+            .stderr
+            .contains("heeded init")
+    );
+}
+
+#[test]
+fn decision_takes_the_text_of_a_record_from_a_file() {
+    let lab = Lab::new("decision-from");
+    let repo = lab.repo(false);
+    assert_eq!(lab.bin(&repo, &["init"]).status, 0);
+    let tree = lab.stream(&repo, "side", "side").tree;
+    let body = "Proposed by: model\n\n## Context\n\nWhy.\n\n## Decision\n\nWhat.\n\n\
+## Consequences\n\nCost.\n";
+    write(&tree, "body.md", body);
+    write(&tree, "short.md", "## Context\n\nWhy.\n");
+
+    let refused = lab.bin(&tree, &["decision", "Half done", "--from", "short.md"]);
+    assert_eq!(refused.status, 1);
+    assert!(refused.stderr.contains("## Decision"), "{}", refused.stderr);
+
+    let made = lab.bin(&tree, &["decision", "Kept whole", "--from", "body.md"]);
+    let file = native(&repo, ".heeded/decisions/0001-kept-whole.md");
+    assert_eq!(made.stdout, format!("created {file}\n"));
+    let text = read(Path::new(&file));
+    assert!(text.starts_with("# 0001: Kept whole\n\nDate: 20"));
+    assert!(text.ends_with(&format!("Z\nStatus: accepted\n{body}")));
+}
+
+#[test]
 fn decision_takes_the_next_number_past_every_branch_and_worktree() {
     let lab = Lab::new("decision");
     let repo = lab.repo(false);
@@ -975,7 +1059,7 @@ fn help_prints_the_summary_or_one_command_and_succeeds() {
             .stdout
             .starts_with("heeded config [dir]")
     );
-    for topic in ["init", "moves", "retro", "config", "help"] {
+    for topic in ["init", "moves", "handoff", "retro", "config", "help"] {
         assert!(
             lab.bin(&lab.tmp, &["help", topic])
                 .stdout

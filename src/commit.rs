@@ -66,6 +66,8 @@ static QUIET: LazyLock<Regex> = LazyLock::new(|| {
 });
 static HEREDOC: LazyLock<Regex> = LazyLock::new(|| re(r#"<<-?\s*(?:'(\w+)'|"(\w+)"|(\w+))"#));
 const WRITERS: [&str; 2] = ["cat", "tee"];
+static HANDS_OFF: LazyLock<Regex> =
+    LazyLock::new(|| re(r#"^\s*["']?(?:[^\s"']*[/\\])?heeded(?:\.exe)?["']?\s+handoff\b"#));
 static SECRETS: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
     vec![
         ("a private key", re(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
@@ -139,9 +141,10 @@ fn settings_change(command: &str) -> bool {
     })
 }
 
-// the command without the bodies of heredocs that cat or tee only write
-// out: a file that mentions git commit is not a commit. A heredoc fed to
-// anything else (a shell, python, node) may run what it holds, so it stays.
+// the command without the bodies of heredocs that cat, tee or `heeded
+// handoff` only write out: a file that mentions git commit is not a
+// commit. A heredoc fed to anything else (a shell, python, node) may run
+// what it holds, so it stays.
 fn spoken(command: &str) -> String {
     let mut kept: Vec<&str> = Vec::new();
     let mut owed: Vec<(&str, bool)> = Vec::new();
@@ -167,12 +170,9 @@ fn spoken(command: &str) -> String {
             let end = (1..=3)
                 .find_map(|group| found.get(group))
                 .map_or("", |word| word.as_str());
-            let feeds = SEPARATORS
-                .split(&line[..at])
-                .last()
-                .and_then(|piece| piece.split_whitespace().next())
-                .unwrap_or("");
-            owed.push((end, WRITERS.contains(&feeds)));
+            let piece = SEPARATORS.split(&line[..at]).last().unwrap_or("");
+            let feeds = piece.split_whitespace().next().unwrap_or("");
+            owed.push((end, WRITERS.contains(&feeds) || HANDS_OFF.is_match(piece)));
         }
     }
 

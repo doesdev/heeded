@@ -57,6 +57,7 @@ heeded init [dir]                   # stamp a repo; never overwrites
 heeded init --notes private/notes   # with the notes somewhere else
 heeded init --tracked               # with the notes committed to the repo
 heeded moves [dir]                  # what changed since the last handoff
+heeded handoff --from draft.md      # write this checkout's handoff
 heeded streams [dir]                # the lines of work under way
 heeded stream start <branch>        # a worktree made ready for a stream
 heeded stream land [name]           # a finished stream into the main branch
@@ -260,6 +261,14 @@ Step 5 is the same thing by hand.
   else writes, so they merge without a conflict. After the merge
   the folder is in the main checkout as committed files:
   `--drop` deletes them, and that deletion is yours to commit.
+- **A stream's handoff is written with `heeded handoff`.** Claude
+  Code keeps a session it has moved into a worktree from editing
+  the main checkout, which is where hidden and private notes are.
+  The command takes the text from `--from <file>` or stdin, checks
+  its shape, and writes the handoff of the checkout it is run in.
+  `heeded decision "<title>" --from <file>` does the same for a new
+  record. There is nothing like it for `plan.md`: change that from
+  the main checkout.
 - **With hidden or private notes there is one plan.** `plan.md`
   and `decisions/` are then a single copy in the main checkout,
   and every stream reads and writes that copy. Nothing merges two
@@ -296,7 +305,7 @@ Step 5 is the same thing by hand.
 
 `heeded decision "<title>"` starts a decision record with the
 next number past every branch and worktree, so two streams never
-take the same one.
+take the same one. `--from <file>` gives it its text.
 
 ## Cursor
 

@@ -15,7 +15,8 @@ pub const OUTSIDE: &str = "outside";
 pub const UNTRACKED: &str = "untracked";
 
 const ASK: &str = "Rewrite it before stopping, using the heeded:handoff skill: \
-what this session did, what it left open, and what comes next.";
+what this session did, what it left open, and what comes next. `heeded handoff` writes \
+it, from a file (`--from <file>`) or stdin, also where an edit tool is kept out of that folder.";
 const LISTED: usize = 20;
 const AGENT_TTL: f64 = 6.0 * 60.0 * 60.0 * 1000.0;
 
@@ -249,8 +250,24 @@ before stopping, unless the owner asked for this repo to opt out."
     }
 }
 
+/// What a refusal adds when the one before it changed nothing: the session
+/// may be unable to do what is asked, and saying it again will not help.
+/// `left` is how many refusals are still to come after this one.
+pub fn again_note(left: u64) -> String {
+    let until = match left {
+        0 => "This is the last refusal".to_string(),
+        1 => "heeded lets go after 1 more refusal".to_string(),
+        n => format!("heeded lets go after {n} more refusals"),
+    };
+
+    format!(
+        "Refused again. If something keeps you from doing this, do not \
+work around it: tell the user what it was and what it said. {until}."
+    )
+}
+
 const RECORDS: &str = "decisions/ holds one record per decision; `heeded decision \"<title>\"` \
-starts the next one, numbered past every branch's.";
+starts the next one, numbered past every branch's, and `--from <file>` gives it its text.";
 
 pub fn notes_note(notes: &str, private: Option<&str>, oracle: &str) -> String {
     let Some(private) = private else {
@@ -294,8 +311,8 @@ and left open)"
     format!(
         "heeded: this checkout is a stream of its own, `{name}`, {on}: one line of work, \
 with its own handoff, beside whatever else is under way in this repo. {first}, and plan.md \
-in {} (current intent). Write this stream's handoff and never the project's ({}); that one \
-is the main checkout's, and takes this stream's open ends when its branch is merged. \
+in {} (current intent). Write this stream's handoff, with `heeded handoff`, and never the \
+project's ({}); that one is the main checkout's, and takes this stream's open ends when its branch is merged. \
 {RECORDS} `{oracle}` is the oracle.",
         said(&now.notes),
         said(&now.trunk)

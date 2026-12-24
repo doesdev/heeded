@@ -2,6 +2,27 @@
 
 ## [Unreleased]
 
+### Added
+
+- `heeded handoff` writes the handoff of the checkout you are in, from
+  a file (`--from`) or stdin. It refuses text that is not in the shape
+  of a handoff and leaves the old one alone.
+- `heeded decision "<title>" --from <file>` starts a record with its
+  text already in it.
+
+### Changed
+
+- When a session is refused a second time at stop, it is told to say
+  what is in its way rather than work around it, and how many refusals
+  are left.
+
+### Fixed
+
+- A session moved into a stream by `/heeded:stream` could not write
+  that stream's handoff when the notes were hidden or private, so it
+  was refused at every stop until heeded gave up. It now has a command
+  to write it with.
+
 ## [0.20.0] - 2026-12-01
 
 ### Added

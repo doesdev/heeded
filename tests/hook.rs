@@ -1250,6 +1250,14 @@ fn a_heredoc_written_to_a_file_is_not_the_command() {
         None
     );
     assert_eq!(
+        bash("heeded handoff <<'EOF'\n- Ran git commit -m x\nEOF"),
+        None
+    );
+    assert_eq!(
+        bash("heeded handoff <<'EOF'\n- x\nEOF\ngit commit -m x"),
+        Some("ask".to_string())
+    );
+    assert_eq!(
         bash("bash <<'EOF'\ngit commit -m x\nEOF"),
         Some("ask".to_string())
     );
@@ -1562,6 +1570,102 @@ fn private_notes_keep_every_worktrees_handoff_and_a_fresh_clone_has_none() {
     assert_eq!(cloud.start().stdout, "");
     cloud.edit("lib/c.js", "c\n");
     assert_eq!(cloud.stop().status, 0);
+}
+
+/// Runs `heeded handoff` as a session's shell does, bracketed by its hooks.
+fn hands_off(lab: &Lab, side: &Stream, call: &str, did: &str) {
+    let event = json!({
+        "tool_name": "Bash",
+        "tool_use_id": call,
+        "tool_input": { "command": "heeded handoff", "description": "Hand off" }
+    });
+
+    side.hook("PreToolUse", event.clone());
+    let ran = lab.bin_at(&lab.home, &side.tree, &["handoff"], Some(&handed(did)));
+    assert_eq!(ran.status, 0, "{}", ran.stderr);
+    side.hook("PostToolUse", event);
+}
+
+#[test]
+fn a_stream_session_settles_up_through_the_handoff_command() {
+    let private = [
+        "init",
+        "--tracked",
+        "--notes",
+        "docs",
+        "--private",
+        ".private",
+    ];
+    let cases: [(&str, &[&str], &str); 3] = [
+        ("hidden", &["init"], ".heeded"),
+        ("private", &private, ".private"),
+        ("tracked", &["init", "--tracked"], ".heeded"),
+    ];
+
+    for (name, args, notes) in cases {
+        let lab = Lab::new(&format!("hands-off-{name}"));
+        let repo = lab.repo(false);
+        assert_eq!(lab.bin(&repo, args).status, 0);
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "Stamp"]);
+        let side = lab.stream(&repo, "side", "side");
+        let holds = if name == "tracked" { &side.tree } else { &repo };
+        let handoff = native(holds, &format!("{notes}/streams/side/handoff.md"));
+        let project = repo.join(notes).join("handoff.md");
+        let before = read(&project);
+
+        side.start();
+        side.edit("lib/x.js", "x\n");
+        let refused = side.stop();
+        assert_eq!(refused.status, 2, "{name}");
+        assert!(refused.stderr.contains(&handoff), "{name}");
+        assert!(refused.stderr.contains("`heeded handoff`"), "{name}");
+
+        hands_off(&lab, &side, "c1", "Added x");
+        assert_eq!(read(std::path::Path::new(&handoff)), handed("Added x"));
+        assert_eq!(side.stop().status, 0, "{name}");
+        assert_eq!(read(&project), before, "{name}");
+
+        // with another session mid-turn in the worktree it settles this
+        // session's work, and only this session's
+        let other = Stream {
+            session: lab.session(&repo, "other"),
+            tree: side.tree.clone(),
+        };
+        other.start();
+        other.hook("UserPromptSubmit", json!({}));
+        side.hook("UserPromptSubmit", json!({}));
+        let writes = |by: &Stream, call: &str, file: &str| {
+            let path = by.tree.join(file).display().to_string();
+            let event = json!({
+                "tool_name": "Write",
+                "tool_use_id": call,
+                "tool_input": { "file_path": path }
+            });
+            by.hook("PreToolUse", event.clone());
+            write(&by.tree, file, "y\n");
+            by.hook("PostToolUse", event);
+        };
+        writes(&other, "o1", "lib/o.js");
+        writes(&side, "c2", "lib/y.js");
+        assert_eq!(side.stop().status, 2, "{name}");
+        hands_off(&lab, &side, "c3", "Added x and y");
+        assert_eq!(side.stop().status, 0, "{name}");
+        assert_eq!(other.stop().status, 2, "{name}");
+    }
+}
+
+#[test]
+fn a_repeated_refusal_says_what_to_do_when_the_handoff_cannot_be_written() {
+    let lab = Lab::new("repeated");
+    let session = lab.started(true);
+    session.edit("work.txt", "work\n");
+
+    let said: Vec<String> = (0..MAX_BLOCKS).map(|_| session.stop().stderr).collect();
+    assert!(!said[0].contains("Refused again"));
+    assert!(said[1].contains("Refused again") && said[1].contains("tell the user"));
+    assert!(said[1].contains("after 1 more refusal"));
+    assert!(said[2].contains("the last refusal"));
 }
 
 #[test]

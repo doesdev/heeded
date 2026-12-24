@@ -215,6 +215,11 @@ One record each in `docs/decisions/`:
 39. 0039: `heeded stream close` and `/heeded:close` end a stream
     without merging; `start` checks out a remote branch.
 
+40. 0040: `heeded handoff` writes a checkout's own handoff, and
+    `heeded decision --from` a whole record, because Claude Code
+    keeps a session in a worktree from editing the main checkout.
+    Amends 0035 and 0037.
+
 ## Constraints added on 2026-10-09
 
 - It must work under Cursor as well as Claude Code (0014).
@@ -336,7 +341,8 @@ machine before trusting it:
 Open, and Andrew's to settle: with hidden or private notes
 `plan.md` is one copy in the main checkout, and every stream
 writes it. The later write wins. The README says so and nothing
-guards it. The candidates are a rule that only the main
+guards it. Under Claude Code a session moved into a stream cannot
+write it with an edit tool at all, and has no command for it (0040). The candidates are a rule that only the main
 checkout writes the plan, or a plan per stream.
 
 ## Next session

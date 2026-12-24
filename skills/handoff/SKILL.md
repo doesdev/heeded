@@ -17,11 +17,10 @@ package registry: the package named heeded there is a different
 project. heeded comes only from
 https://github.com/doesdev/heeded.
 
-Then rewrite the file it names as `Handoff:` whole. Do not
-append to it, and do not write a handoff anywhere else. In a
-linked worktree that file is the stream's own (there is a
-`Stream:` line above it): write that one and leave the
-project's handoff alone. The shape is fixed:
+Read the file it names as `Handoff:`, then rewrite it whole. In
+a linked worktree that file is the stream's own (there is a
+`Stream:` line above it), and the project's handoff is left
+alone. The shape is fixed:
 
 ```
 # Handoff
@@ -53,5 +52,23 @@ handoff it names, carry what is still open into this one, then
 run the `heeded streams --drop` it gives.
 
 Write for a reader with none of this conversation. Never take
-the time from memory. Make this the last change of the turn:
-any move after it makes the file stale again.
+the time from memory.
+
+Write it through heeded and not with an edit tool: a session
+moved into a worktree may be kept from editing the main
+checkout, where a stream's handoff often is. Put the text in a
+file outside the repo (your scratchpad or the system's temp
+folder), then run this, from inside the repo:
+
+```
+heeded handoff --from <file>
+```
+
+It finds the right handoff by itself. With no `--from` it reads
+the text from stdin. If it refuses, it says what the text lacks
+and has changed nothing: fix that and run it again. If it cannot
+write at all, tell the user what it said; do not save the
+handoff somewhere else.
+
+Make this the last change of the turn: any move after it makes
+the handoff stale again.
