@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-24
+
 ### Added
 
 - `heeded handoff` writes the handoff of the checkout you are in, from
