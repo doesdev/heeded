@@ -219,6 +219,8 @@ One record each in `docs/decisions/`:
     `heeded decision --from` a whole record, because Claude Code
     keeps a session in a worktree from editing the main checkout.
     Amends 0035 and 0037.
+41. 0041: a session whose worktree was removed goes back to the
+    main checkout without a pass, owing what it owed. Amends 0037.
 
 ## Constraints added on 2026-10-09
 

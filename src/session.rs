@@ -236,11 +236,13 @@ pub fn listed_values(entries: &[Value]) -> String {
     )
 }
 
-pub fn reason_for(why: &str, file: &str, pending: &[Entry]) -> String {
+/// `stamp` is the checkout whose marker is, or was, in force.
+pub fn reason_for(why: &str, stamp: &str, file: &str, pending: &[Entry]) -> String {
     match why {
         "marker-missing" => format!(
-            "{MARKER} is gone, and it is what opts this repo in to heeded. Put it back \
-before stopping, unless the owner asked for this repo to opt out."
+            "{} is gone, and it is what opts this repo in to heeded. Put it back \
+before stopping, unless the owner asked for this repo to opt out.",
+            Path::new(stamp).join(MARKER).display()
         ),
         "handoff-missing" => format!("{file} is gone. {ASK}"),
         _ => format!(
@@ -248,6 +250,22 @@ before stopping, unless the owner asked for this repo to opt out."
             listed(pending)
         ),
     }
+}
+
+/// Told at each stop to the user of a session whose worktree was removed
+/// and that has no other checkout to go back to.
+pub fn homeless_note(tree: &str, owed: usize) -> String {
+    let owing = match owed {
+        0 => String::new(),
+        1 => " It had not handed off 1 move.".to_string(),
+        n => format!(" It had not handed off {n} moves."),
+    };
+
+    format!(
+        "heeded: the worktree this session was started in, {tree}, was removed.{owing} \
+Nothing it does from here on is logged or asked for. Start a session in a checkout that is \
+still there to go on."
+    )
 }
 
 /// What a refusal adds when the one before it changed nothing: the session

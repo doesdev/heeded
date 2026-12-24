@@ -10,6 +10,7 @@ use crate::consts::{HANDOFF, JOURNAL};
 use crate::git::{common_of, git, root_and_main, root_of};
 use crate::notes::place_of;
 use crate::paths::{clean, within};
+use crate::streams::untouched;
 
 pub const SECTIONS: [&str; 4] = ["Did", "Did not", "Open", "Next"];
 
@@ -37,6 +38,9 @@ pub struct Snapshot {
     pub stream: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
+    /// Nobody has handed off in the stream: its handoff is the blank one.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub blank: bool,
     /// The project's own handoff, which a stream reads and never writes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trunk: Option<String>,
@@ -235,6 +239,7 @@ pub fn snapshot(dir: &Path, cwd: Option<&str>) -> Result<Snapshot, String> {
     let trunk = place.base.as_ref().map(|base| base.join(HANDOFF));
     let mut now = Snapshot {
         handoff: file.as_ref().and_then(|file| hash_file(file)),
+        blank: place.stream.is_some() && file.as_deref().is_some_and(untouched),
         side: side_of(dir, &root, cwd),
         notes: show(&place.notes),
         file: show(&file),

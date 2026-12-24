@@ -254,6 +254,13 @@ Step 5 is the same thing by hand.
   into a worktree is still the checkout's it started in, and owes
   its work there to that handoff. `heeded stream start` and
   `heeded stream land` are what let it move, once each.
+- **A session outlives its worktree.** Merge a stream by hand and
+  drop it, or remove its worktree with git, and a session that was
+  moved into it is the main checkout's again from its next move. It
+  keeps what it had not handed off, and owes the project's handoff
+  for the stream unless nobody had handed off there. `heeded stream
+  land` saves the extra ask. A session started in the worktree has
+  nowhere to go back to: it is let go, and says so at each stop.
 - **Where a stream's folder is.** Hidden or private notes exist
   only in the main checkout, so `streams/<name>/` is there, and
   every worktree on the machine finds it. Notes committed with

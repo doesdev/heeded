@@ -7,15 +7,15 @@ use serde_json::{Map, Value, json};
 
 use crate::clock::{iso, now_ms};
 use crate::consts::{JOURNAL_MAX, MAX_BLOCKS};
-use crate::git::root_and_main;
+use crate::git::{root_and_main, root_of};
 use crate::harness::{Event, Outcome};
 use crate::journal::{Journal, unhanded};
 use crate::notes::checkout_top;
-use crate::paths::clean;
+use crate::paths::{clean, within};
 use crate::presence::{Calls, Other, Presence};
 use crate::session::{
-    Entry, OUTSIDE, State, UNTRACKED, again_note, decide, directives_note, leftover_note, live,
-    notes_note, open, reason_for, shared_note, stream_note, to_move, track,
+    Entry, OUTSIDE, State, UNTRACKED, again_note, decide, directives_note, homeless_note,
+    leftover_note, live, notes_note, open, reason_for, shared_note, stream_note, to_move, track,
 };
 use crate::settings::{directives_of, oracle_of, settings_for};
 use crate::snapshot::{Snapshot, checkout_of, hash_file, moved, ours_of, project_side, snapshot};
@@ -33,6 +33,19 @@ fn saved(store: &Store, id: &str) -> Option<State> {
     store
         .load(id)
         .and_then(|saved| serde_json::from_value(saved).ok())
+}
+
+fn line_of(session: Option<&str>, entry: &Entry) -> Value {
+    let mut line = Map::new();
+    line.insert("ts".into(), json!(iso(now_ms())));
+    if let Some(session) = session {
+        line.insert("session".into(), json!(session));
+    }
+    if let Ok(Value::Object(fields)) = serde_json::to_value(entry) {
+        line.extend(fields);
+    }
+
+    Value::Object(line)
 }
 
 fn call_of(event: &Event) -> String {
@@ -86,16 +99,8 @@ impl Turn<'_> {
     }
 
     fn log(&self, entry: &Entry) {
-        let mut line = Map::new();
-        line.insert("ts".into(), json!(iso(now_ms())));
-        if let Some(session) = &self.session {
-            line.insert("session".into(), json!(session));
-        }
-        if let Ok(Value::Object(fields)) = serde_json::to_value(entry) {
-            line.extend(fields);
-        }
-
-        self.journal.append(&Value::Object(line));
+        self.journal
+            .append(&line_of(self.session.as_deref(), entry));
     }
 
     // whatever changed since `state` last looked is one move, `mv`
@@ -279,7 +284,8 @@ impl Turn<'_> {
             };
         }
 
-        let mut refusal = reason_for(why, file.unwrap_or("undefined"), &state.pending);
+        let stamp = self.now.main.as_deref().unwrap_or(&self.now.root);
+        let mut refusal = reason_for(why, stamp, file.unwrap_or("undefined"), &state.pending);
         if state.blocks > 0 {
             refusal = format!("{refusal}\n{}", again_note(MAX_BLOCKS - state.blocks - 1));
         }
@@ -336,6 +342,29 @@ enum Move {
     In(Option<Box<Snapshot>>),
     /// Back to the main checkout, having landed the stream it names.
     Out(String),
+    /// Back to the main checkout with no pass, because the worktree of the
+    /// stream it names was removed.
+    Lost(String),
+}
+
+// the worktree a session is kept in, when it is no longer there: dropped
+// after a merge by hand, or removed with git. The folder itself can outlive
+// that, held open by a shell, so it goes by the `.git` in it.
+fn removed(saved: &State) -> Option<&Path> {
+    let tree = Path::new(saved.checkout.as_deref()?);
+
+    (!tree.join(".git").exists()).then_some(tree)
+}
+
+// can a session kept in `tree`, now removed, go back to the main checkout:
+// only when that is the project its harness keeps it in, and not the
+// worktree, whose folders above it may well be the main checkout
+fn returns(tree: &Path, event: &Event) -> bool {
+    let dir = Path::new(&event.dir);
+    let at = within(tree, dir);
+    let outside = at.starts_with("..") || Path::new(&at).is_absolute();
+
+    outside && checkout_top(dir).is_some_and(|(_, linked)| !linked)
 }
 
 // a session is kept where it was first seen, and a `cd` does not move it.
@@ -344,6 +373,14 @@ enum Move {
 // it was run in. The session next seen there (or back in the main
 // checkout) takes it and moves. Found without git: this runs every event.
 fn passing(saved: &State, event: &Event) -> Option<(Option<String>, Move)> {
+    // whoever reports it, a subagent included: there is no staying
+    if let Some(tree) = removed(saved) {
+        let folder = tree.file_name().map(|name| name.to_string_lossy());
+        let name = saved.last.stream.as_deref().or(folder.as_deref());
+
+        return returns(tree, event)
+            .then(|| (None, Move::Lost(name.unwrap_or_default().to_string())));
+    }
     if event.agent.is_some() {
         return None;
     }
@@ -392,6 +429,7 @@ fn opened(saved: Option<&State>, event: &Event, now: &mut Snapshot) -> bool {
     let (branch, head) = (now.branch.as_deref(), now.head.as_deref());
     streams::open(Path::new(file), stream, branch, head);
     now.handoff = hash_file(Path::new(file));
+    now.blank = streams::untouched(Path::new(file));
 
     now.handoff.is_some()
 }
@@ -406,8 +444,18 @@ pub fn before(store: &Store, event: &Event) {
         return;
     };
 
-    let others = Presence::new(store.dir(), &state.last.root).others(id, now_ms());
-    let dir = state.checkout.as_deref().unwrap_or(&event.dir);
+    // with its worktree removed, the call after this one finds the session
+    // back in the main checkout, so that is what the mark is of
+    let (dir, root) = match (&state.checkout, removed(&state)) {
+        (_, Some(tree)) if !returns(tree, event) => return,
+        (Some(tree), None) => (tree.as_str(), state.last.root.clone()),
+        (_, Some(_)) => {
+            let root = root_of(Path::new(&event.dir)).display().to_string();
+            (event.dir.as_str(), root)
+        }
+        (None, None) => (event.dir.as_str(), state.last.root.clone()),
+    };
+    let others = Presence::new(store.dir(), &root).others(id, now_ms());
     let mark = (!others.is_empty())
         .then(|| snapshot(Path::new(dir), event.cwd.as_deref()).ok())
         .flatten();
@@ -418,6 +466,18 @@ pub fn handle(store: &Store, home: &Path, event: &Event) -> Result<Outcome, Stri
     let id = event.id.clone().unwrap_or_else(|| "undefined".to_string());
     let mut saved = saved(store, &id);
     let passed = saved.as_ref().and_then(|state| passing(state, event));
+    // nowhere to go back to: its state is left as it was, in case the
+    // worktree comes back
+    if let Some(state) = saved.as_ref().filter(|_| passed.is_none())
+        && let Some(tree) = removed(state)
+    {
+        let told = state.stamped && event.name.as_deref() == Some("stop");
+        let note = homeless_note(&tree.display().to_string(), state.pending.len());
+        return Ok(Outcome {
+            notice: told.then_some(note),
+            ..Outcome::default()
+        });
+    }
     let checkout = match &passed {
         Some((to, _)) => to.clone(),
         None => checkout_for(saved.as_ref(), event),
@@ -426,12 +486,15 @@ pub fn handle(store: &Store, home: &Path, event: &Event) -> Result<Outcome, Stri
     let mut now = snapshot(Path::new(dir), event.cwd.as_deref())?;
     let fresh = opened(saved.as_ref(), event, &mut now);
     let journal = Journal::new(now.journal.as_ref().map(PathBuf::from));
+    let presence = Presence::new(store.dir(), &now.root);
+    let others = presence.others(&id, now_ms());
     // the session starts over where it has moved to: nothing that changed
     // there before it was let in is its work, and what it did on the way
     // in is. What it owed, it still owes. Back in the main checkout it
     // owes the project's handoff for the landing.
     let saved_file = saved.as_ref().and_then(|state| state.last.file.clone());
     if let (Some((to, how)), Some(state)) = (&passed, saved.as_mut()) {
+        let blank = state.last.blank;
         state.checkout = to.clone();
         state.last = now.clone();
         state.stamped = now.handoff.is_some();
@@ -454,24 +517,40 @@ pub fn handle(store: &Store, home: &Path, event: &Event) -> Result<Outcome, Stri
                         what,
                         ..Entry::default()
                     };
-                    let mut line = Map::new();
-                    line.insert("ts".into(), json!(iso(now_ms())));
-                    line.insert("session".into(), json!(id));
-                    if let Ok(Value::Object(fields)) = serde_json::to_value(&landed) {
-                        line.extend(fields);
-                    }
-                    journal.append(&Value::Object(line));
+                    journal.append(&line_of(Some(&id), &landed));
                     state.pending.push(landed);
+                }
+            }
+            Move::Lost(name) => {
+                // what it owed was logged in the stream's own journal,
+                // which may have gone with it
+                if !blank {
+                    state.pending.push(Entry {
+                        tool: "Bash".to_string(),
+                        what: format!("Leave stream {name}, its worktree was removed"),
+                        ..Entry::default()
+                    });
+                }
+                for owed in &state.pending {
+                    journal.append(&line_of(Some(&id), owed));
+                }
+                // refusals over the missing worktree are not held against it
+                state.blocks = 0;
+                // this event may be the first heard of work in the main
+                // checkout; with another session there it may not be its own
+                let side = project_side(Path::new(&now.root));
+                let seen = state.sides.get(&side.root);
+                if others.is_empty() && seen.is_some_and(|seen| *seen != side.tree) {
+                    state.last.tree = None;
                 }
             }
         }
         store.save(&id, &serde_json::to_value(&*state).unwrap_or(Value::Null));
     }
-    let presence = Presence::new(store.dir(), &now.root);
     let turn = Turn {
         store,
         home,
-        others: presence.others(&id, now_ms()),
+        others,
         calls: Calls::new(store.dir(), &id),
         id,
         checkout,

@@ -150,7 +150,11 @@ fn stop_refuses_when_the_marker_was_deleted() {
 
     let refused = session.stop();
     assert_eq!(refused.status, 2);
-    assert!(refused.stderr.starts_with(&format!("{MARKER} is gone")));
+    assert!(
+        refused
+            .stderr
+            .starts_with(&format!("{} is gone", native(&session.repo, MARKER)))
+    );
 
     for _ in 1..MAX_BLOCKS {
         assert_eq!(session.stop().status, 2);
@@ -1815,6 +1819,225 @@ fn a_session_moves_into_a_stream_it_started_and_back_when_it_lands() {
     let refused = stay.stop();
     assert_eq!(refused.status, 2);
     assert!(refused.stderr.contains("streams"));
+}
+
+/// A session that `heeded stream start` moved from the main checkout into
+/// a stream, where it has committed its work.
+struct Mover<'a> {
+    lab: &'a Lab,
+    session: Session<'a>,
+    repo: std::path::PathBuf,
+    tree: std::path::PathBuf,
+}
+
+impl Mover<'_> {
+    fn new(lab: &Lab) -> Mover<'_> {
+        let repo = lab.repo(false);
+        assert_eq!(lab.bin(&repo, &["init"]).status, 0);
+        let session = lab.session(&repo, "mover");
+        session.start();
+        session.bash("Start the stream", || {
+            assert_eq!(lab.bin(&repo, &["stream", "start", "search"]).status, 0);
+        });
+        let mover = Mover {
+            tree: repo.join(".worktrees").join("search"),
+            lab,
+            session,
+            repo,
+        };
+        write(&mover.tree, "search.txt", "search\n");
+        mover.ran(&mover.tree, "Write search");
+        git(&mover.tree, &["add", "-A"]);
+        git(&mover.tree, &["commit", "-q", "-m", "Add search"]);
+        mover.ran(&mover.tree, "Commit search");
+
+        mover
+    }
+
+    fn at(&self, cwd: &std::path::Path, event: &str, extra: serde_json::Value) -> Ran {
+        let mut input = json!({ "cwd": cwd.display().to_string() });
+        input
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+
+        self.session.hook(event, input)
+    }
+
+    fn ran(&self, cwd: &std::path::Path, said: &str) -> Ran {
+        let input = json!({ "tool_name": "Bash", "tool_input": { "description": said } });
+
+        self.at(cwd, "PostToolUse", input)
+    }
+
+    fn hands_off(&self, cwd: &std::path::Path, did: &str) {
+        let ran = self
+            .lab
+            .bin_at(&self.lab.home, cwd, &["handoff"], Some(&handed(did)));
+        assert_eq!(ran.status, 0, "{}", ran.stderr);
+        self.ran(cwd, "Hand off");
+    }
+
+    fn merge(&self) {
+        git(&self.repo, &["merge", "-q", "--ff-only", "search"]);
+    }
+
+    fn drop_stream(&self) {
+        let ran = self.lab.bin(&self.repo, &["streams", "--drop", "search"]);
+        assert_eq!(ran.status, 0, "{}", ran.stderr);
+    }
+
+    /// The gate works in the main checkout as if the session never left.
+    fn is_gated_in_main(&self) {
+        self.hands_off(&self.repo, "Folded search in");
+        assert_eq!(self.session.stop().status, 0);
+        self.session.edit("later.txt", "later\n");
+        assert!(moves(&self.session.journal()).contains(&pair("Edit", "later.txt")));
+        let refused = self.session.stop();
+        assert_eq!(refused.status, 2);
+        assert!(refused.stderr.contains(&native(&self.repo, HANDOFF)));
+        assert!(refused.stderr.contains("- Edit later.txt"));
+        assert!(!refused.stderr.contains("Refused again"));
+    }
+}
+
+#[test]
+fn a_session_whose_stream_is_merged_by_hand_and_dropped_is_the_main_checkouts_again() {
+    let lab = Lab::new("dropped");
+    let mover = Mover::new(&lab);
+    mover.hands_off(&mover.tree, "Added search");
+    assert_eq!(mover.at(&mover.tree, "Stop", json!({})).status, 0);
+
+    mover.merge();
+    mover.ran(&mover.repo, "Merge it");
+    mover.drop_stream();
+    mover.ran(&mover.repo, "Drop the stream");
+    assert!(!exists(&mover.tree));
+
+    // it owes the project's handoff for the landing, not a marker
+    let refused = mover.session.stop();
+    assert_eq!(refused.status, 2);
+    assert!(!refused.stderr.contains(MARKER), "{}", refused.stderr);
+    assert!(refused.stderr.contains(&native(&mover.repo, HANDOFF)));
+    assert!(
+        refused
+            .stderr
+            .contains("- Bash Leave stream search, its worktree was removed")
+    );
+    let told = lab.bin(&mover.repo, &["moves"]).stdout;
+    assert!(
+        told.contains("- Bash Merge it\n- Bash Leave stream search"),
+        "{told}"
+    );
+    mover.is_gated_in_main();
+}
+
+#[test]
+fn dropping_a_stream_is_not_a_way_past_what_is_owed_in_it() {
+    let lab = Lab::new("dropped-owing");
+    let mover = Mover::new(&lab);
+    mover.merge();
+    mover.drop_stream();
+    mover.ran(&mover.repo, "Drop the stream");
+
+    let refused = mover.session.stop();
+    assert_eq!(refused.status, 2);
+    for owed in ["- Bash Write search", "- Bash Commit search"] {
+        assert!(refused.stderr.contains(owed), "{}", refused.stderr);
+        assert!(lab.bin(&mover.repo, &["moves"]).stdout.contains(owed));
+    }
+    mover.is_gated_in_main();
+}
+
+#[test]
+fn a_worktree_removed_without_heeded_gives_its_session_back_too() {
+    let lab = Lab::new("removed");
+    let mover = Mover::new(&lab);
+    mover.hands_off(&mover.tree, "Added search");
+    let tree = mover.tree.display().to_string();
+    git(&mover.repo, &["worktree", "remove", &tree]);
+
+    // the first heard from it is work in the main checkout, which counts
+    mover.session.edit("first.txt", "first\n");
+    let refused = mover.session.stop();
+    assert_eq!(refused.status, 2);
+    assert!(
+        refused.stderr.contains("- Edit first.txt"),
+        "{}",
+        refused.stderr
+    );
+    assert!(refused.stderr.contains("Leave stream search"));
+    mover.is_gated_in_main();
+}
+
+#[test]
+fn a_session_back_from_a_removed_worktree_owes_nothing_for_anothers_work() {
+    let lab = Lab::new("removed-shared");
+    let mover = Mover::new(&lab);
+    mover.hands_off(&mover.tree, "Added search");
+    let tree = mover.tree.display().to_string();
+    git(&mover.repo, &["worktree", "remove", &tree]);
+    let other = lab.session(&mover.repo, "other");
+    other.start();
+    other.prompt();
+    other.writes("o1", "other.txt", "other\n");
+
+    mover
+        .session
+        .call("m1", "Bash", json!({ "description": "Look" }), || {});
+    let refused = mover.session.stop();
+    assert!(refused.stderr.contains("Leave stream search"));
+    assert!(!refused.stderr.contains("Bash Look"), "{}", refused.stderr);
+
+    mover.session.writes("m2", "mine.txt", "mine\n");
+    assert!(mover.session.stop().stderr.contains("- Edit mine.txt"));
+}
+
+#[test]
+fn a_blank_stream_that_is_removed_leaves_its_session_owing_nothing() {
+    let lab = Lab::new("removed-blank");
+    let repo = lab.repo(false);
+    assert_eq!(lab.bin(&repo, &["init"]).status, 0);
+    let side = lab.stream(&repo, "side", "side");
+    side.start();
+    side.bash("Look around", || {});
+    let closed = lab.bin(&repo, &["stream", "close", "side"]);
+    assert_eq!(closed.status, 0, "{}", closed.stderr);
+    assert!(!exists(&side.tree));
+
+    side.session.bash("Back", || {});
+    assert_eq!(side.session.stop().status, 0);
+    side.session.edit("later.txt", "later\n");
+    assert_eq!(side.session.stop().status, 2);
+}
+
+#[test]
+fn a_session_started_in_a_worktree_that_is_removed_is_let_go_and_told() {
+    let lab = Lab::new("removed-home");
+    let repo = lab.repo(false);
+    assert_eq!(lab.bin(&repo, &["init"]).status, 0);
+    let tree = repo.join(".worktrees").join("stay");
+    let at = tree.display().to_string();
+    git(&repo, &["worktree", "add", "-q", "-b", "stay", &at]);
+    let stay = lab.session(&tree, "stay");
+    stay.start();
+    stay.edit("stay.txt", "stay\n");
+    assert_eq!(stay.stop().status, 2);
+    git(&repo, &["worktree", "remove", "--force", &at]);
+
+    stay.bash("Anything", || {});
+    for _ in 0..2 {
+        let gone = stay.stop();
+        assert_eq!(gone.status, 0, "{}", gone.stderr);
+        let said = gone.json()["systemMessage"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        assert!(said.contains(&format!("{at}, was removed")), "{said}");
+        assert!(said.contains("1 move"), "{said}");
+    }
+    // nothing of it lands on the main checkout, which is not its own
+    assert!(journal(&repo.join(JOURNAL)).is_empty());
 }
 
 #[test]

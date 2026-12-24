@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+### Changed
+
+- The refusal for a missing `.heeded.json` says which folder it is
+  missing from.
+
+### Fixed
+
+- A session whose stream was merged with plain `git merge` and then
+  dropped, or whose worktree was removed with git, was refused at stop
+  for a missing `.heeded.json`, and after that nothing it did was
+  logged or asked for. It is now the main checkout's again, and still
+  owes what it had not handed off.
+- A session started in a worktree that has since been removed is let
+  go at stop, and you are told why.
+
 ## [0.21.0] - 2026-12-24
 
 ### Added
