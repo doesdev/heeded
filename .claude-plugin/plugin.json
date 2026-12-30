@@ -1,6 +1,6 @@
 {
   "name": "heeded",
-  "version": "0.21.1",
+  "version": "0.22.0-rc.1",
   "description": "Workflow guardrails that get installed instead of remembered",
   "author": { "name": "Andrew Carpenter" }
 }

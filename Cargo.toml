@@ -1,6 +1,6 @@
 [package]
 name = "heeded"
-version = "0.21.1"
+version = "0.22.0-rc.1"
 edition = "2024"
 description = "Workflow guardrails that get installed instead of remembered"
 license = "MIT"

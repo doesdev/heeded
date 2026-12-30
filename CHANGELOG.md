@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.22.0-rc.1] - 2026-12-30
+
 ### Added
 
 - `/heeded:read` makes a session read only: no worktree, no branch
