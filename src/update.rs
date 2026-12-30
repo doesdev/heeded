@@ -41,10 +41,21 @@ fn triple(version: &str) -> Option<(u64, u64, u64)> {
     parts.next().is_none().then_some(found)
 }
 
-/// Is the release tagged `tag` newer than `version`. `None` when either is
-/// not `X.Y.Z`.
+/// Is the release tagged `tag` newer than `version`. A pre-release build
+/// (`X.Y.Z-rc.N`) is older than the `X.Y.Z` it leads up to. `None` when
+/// `version` is neither, or `tag` is not `X.Y.Z`: a pre-release is never
+/// one to update to.
 pub fn newer(tag: &str, version: &str) -> Option<bool> {
-    Some(triple(tag)? > triple(version)?)
+    if tag.trim_start_matches('v') == version {
+        return Some(false);
+    }
+    let (base, early) = match version.split_once('-') {
+        Some((base, _)) => (base, true),
+        None => (version, false),
+    };
+    let (tag, base) = (triple(tag)?, triple(base)?);
+
+    Some(tag > base || (early && tag == base))
 }
 
 /// The digest `SHA256SUMS` gives for `name`.
@@ -255,6 +266,13 @@ mod tests {
             ("0.15.0", "0.14.0", Some(true)),
             ("v0.15", "0.14.0", None),
             ("v0.15.0-rc1", "0.14.0", None),
+            // from a pre-release: on to its own release and past it, and
+            // never back to the one before
+            ("v0.15.0", "0.15.0-rc.1", Some(true)),
+            ("v0.15.1", "0.15.0-rc.1", Some(true)),
+            ("v0.14.9", "0.15.0-rc.1", Some(false)),
+            ("v0.15.0-rc.1", "0.15.0-rc.1", Some(false)),
+            ("v0.15.0-rc.2", "0.15.0-rc.1", None),
             ("v0.15.0.1", "0.14.0", None),
             ("latest", "0.14.0", None),
         ];

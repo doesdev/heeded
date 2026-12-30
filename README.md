@@ -50,6 +50,12 @@ marketplace update heeded` and `claude plugin update heeded@heeded`.
 `curl`. A marketplace added from a folder updates from that folder,
 so bring that checkout up to date as well.
 
+A pre-release, tagged `vX.Y.Z-rc.N`, is on the releases page and is
+never what `heeded update` installs. To try one, download its binary
+as above, and take the plugin from a checkout at the same tag. From
+a pre-release, `heeded update` goes on to the release it led up to
+once that is out.
+
 ## Usage
 
 ```sh
@@ -246,7 +252,7 @@ take while another session is writing there. From then on it owes
 a handoff like any session, also for anything it changed while
 read only and had not put back. Scratch stays where it is.
 
-Read only came after 0.21.1. It is tested with hook events played
+Read only is new in 0.22.0. It is tested with hook events played
 back and has not been run in a real session yet.
 
 ### By hand, from start to finish
@@ -484,7 +490,8 @@ npm run check
 CI runs the same check on Windows, Linux and macOS for every push.
 Pushing a tag `vX.Y.Z` that matches `Cargo.toml` builds the release
 binaries and publishes them with the notes from that version's
-changelog section.
+changelog section. A tag `vX.Y.Z-rc.N` does the same as a
+pre-release.
 
 That runs `cargo fmt --check`, `cargo clippy` and `cargo test`; npm
 is only the name the check goes by (decision 0003). The Node

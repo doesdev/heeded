@@ -230,6 +230,8 @@ One record each in `docs/decisions/`:
 42. 0042: `heeded stream read` and `/heeded:read` make a session
     read only, with scratch git never sees; `heeded stream write`
     switches it back. Amends 0035.
+43. 0043: a tag `vX.Y.Z-rc.N` is a pre-release, which `heeded
+    update` never installs and always leaves. Amends 0028 and 0032.
 
 ## Constraints added on 2026-10-09
 

@@ -25,6 +25,8 @@
 - A session that is read only can run beside one that is writing in
   the same checkout. Neither is told to take a worktree, and the
   writer is judged as if it were alone.
+- `heeded update` on a pre-release build moves on to the release it
+  led up to. It never installs a pre-release.
 
 ## [0.21.1] - 2026-12-24
 

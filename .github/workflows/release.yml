@@ -1,7 +1,9 @@
 name: release
 
 # a pushed tag vX.Y.Z builds every target and publishes them, with
-# checksums, as that tag's GitHub release
+# checksums, as that tag's GitHub release. A tag with a dash in it
+# (vX.Y.Z-rc.N) is published as a pre-release: GitHub never calls one of
+# those the latest, which is what `heeded update` asks for
 
 on:
   push:
@@ -17,6 +19,7 @@ defaults:
 env:
   GH_TOKEN: ${{ github.token }}
   TAG: ${{ github.ref_name }}
+  PRE: ${{ contains(github.ref_name, '-') }}
 
 jobs:
   draft:
@@ -35,7 +38,7 @@ jobs:
             on { print }
           ' CHANGELOG.md > notes.md
           [ -s notes.md ] || { echo "no changelog section for $TAG"; exit 1; }
-      - run: gh release create "$TAG" --draft --verify-tag --title "$TAG" --notes-file notes.md
+      - run: gh release create "$TAG" --draft --prerelease="$PRE" --verify-tag --title "$TAG" --notes-file notes.md
 
   build:
     needs: draft
@@ -78,4 +81,4 @@ jobs:
           sha256sum heeded-* > SHA256SUMS
           cat SHA256SUMS
           gh release upload "$TAG" SHA256SUMS --repo "$GITHUB_REPOSITORY"
-      - run: gh release edit "$TAG" --draft=false --repo "$GITHUB_REPOSITORY"
+      - run: gh release edit "$TAG" --draft=false --prerelease="$PRE" --repo "$GITHUB_REPOSITORY"
