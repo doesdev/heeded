@@ -38,17 +38,19 @@ impl Presence {
     }
 
     /// Records that `id` was heard from at `at`, in a turn or between two.
-    pub fn mark(&self, id: &str, at: u64, idle: bool) {
+    /// `reads` is that it is read only and has changed nothing.
+    pub fn mark(&self, id: &str, at: u64, idle: bool, reads: bool) {
         let _ = std::fs::create_dir_all(&self.dir);
         let _ = std::fs::write(
             self.dir.join(format!("{}.json", name_of(id))),
-            json!({ "ts": at, "idle": idle }).to_string(),
+            json!({ "ts": at, "idle": idle, "reads": reads }).to_string(),
         );
     }
 
     /// The other sessions that are in the middle of a turn here, or have
     /// been heard from since `id` last was: any of them may have changed
-    /// the checkout since `id` last looked. Clears away what the dead left.
+    /// the checkout since `id` last looked. One that is read only has
+    /// not, and is left out. Clears away what the dead left.
     pub fn others(&self, id: &str, at: u64) -> Vec<Other> {
         let Ok(found) = std::fs::read_dir(&self.dir) else {
             return vec![];
@@ -66,7 +68,9 @@ impl Presence {
                 .and_then(|text| serde_json::from_str(&text).ok())
                 .unwrap_or(Value::Null);
 
+            let writes = said["reads"].as_bool() != Some(true);
             match said["ts"].as_u64().filter(|ts| at < ts + TTL) {
+                Some(_) if !writes && name != own => {}
                 Some(ts) => seen.push((name, ts, said["idle"].as_bool() != Some(false))),
                 None => {
                     let _ = std::fs::remove_file(&file);
@@ -153,11 +157,13 @@ mod tests {
 
         assert!(here.others("a", 0).is_empty());
 
-        here.mark("a", at, false);
-        here.mark("b-1", at + 5, false);
-        here.mark("c", at - 5, true);
-        here.mark("d", at + 5, true);
-        here.mark("e", 8 * hour, false);
+        here.mark("a", at, false, false);
+        here.mark("b-1", at + 5, false, false);
+        here.mark("c", at - 5, true, false);
+        here.mark("d", at + 5, true, false);
+        here.mark("e", 8 * hour, false, false);
+        // one that is read only changes nothing, mid-turn or not
+        here.mark("f", at + 5, false, true);
         // mid-turn, or between turns but heard from since a last was
         assert_eq!(
             here.others("a", at + 9),

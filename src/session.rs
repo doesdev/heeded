@@ -7,7 +7,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::consts::MARKER;
+use crate::consts::{MARKER, SCRATCH_DAYS};
 use crate::paths::{resolve, within};
 use crate::snapshot::Snapshot;
 
@@ -45,6 +45,52 @@ pub struct State {
     /// Has this session been told it shares its checkout.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub warned: bool,
+    /// Set while the session is read only in its checkout.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reading: Option<Reading>,
+}
+
+/// A session that is read only: it owes no handoff while it leaves the
+/// checkout as it found it. What it changes is held here and not
+/// journaled, to be put back or, once it switches to write, handed off.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Reading {
+    /// The folder its throwaway files go in, which git does not see.
+    pub scratch: String,
+    pub changed: Vec<Entry>,
+    /// How the checkout looked before the first of `changed`, while it
+    /// can still be seen put back.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clean: Option<Clean>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Clean {
+    pub head: Option<String>,
+    pub tree: Option<String>,
+}
+
+impl State {
+    /// Read only, with nothing changed that is still to be put back.
+    pub fn reads(&self) -> bool {
+        self.reading
+            .as_ref()
+            .is_some_and(|reading| reading.changed.is_empty())
+    }
+
+    /// Ends reading. What the session changed while read only is owed a
+    /// handoff from here on, as any other move is.
+    pub fn writes(&mut self) -> Vec<Entry> {
+        let held = self
+            .reading
+            .take()
+            .map_or_else(Vec::new, |reading| reading.changed);
+        self.pending.extend(held.clone());
+
+        held
+    }
 }
 
 pub fn open(now: &Snapshot) -> State {
@@ -112,6 +158,8 @@ pub fn to_move(tool: &str, input: &Value, root: &str) -> Entry {
 /// session's too. `moved` is HEAD moving onto commits with work in them.
 /// A checkout that changed branch has another stream's handoff: a
 /// different file is neither a write to the old one nor its loss.
+/// A read-only session's change is held and makes no entry: with the
+/// checkout back as it was, it was never made.
 pub fn track(state: &State, now: &Snapshot, mv: Entry, moved: bool) -> (State, Option<Entry>) {
     let last = &state.last;
     let same = now.file == last.file;
@@ -142,11 +190,39 @@ pub fn track(state: &State, now: &Snapshot, mv: Entry, moved: bool) -> (State, O
     };
     if wrote {
         next.pending.clear();
-    } else if entry.tool != OUTSIDE {
+        return (next, Some(entry));
+    }
+    if entry.tool == OUTSIDE {
+        return (next, Some(entry));
+    }
+    let Some(reading) = next.reading.as_mut() else {
         next.pending.push(entry.clone());
+        return (next, Some(entry));
+    };
+
+    // a lost handoff or work in a side worktree cannot be seen put back
+    let seen = !lost && !aside;
+    if reading.changed.is_empty() {
+        reading.clean = seen.then(|| Clean {
+            head: last.head.clone(),
+            tree: last.tree.clone(),
+        });
+    } else if !seen {
+        reading.clean = None;
+    }
+    let back = seen
+        && reading
+            .clean
+            .as_ref()
+            .is_some_and(|clean| clean.head == now.head && clean.tree == now.tree);
+    if back {
+        reading.changed.clear();
+        reading.clean = None;
+    } else {
+        reading.changed.push(entry);
     }
 
-    (next, Some(entry))
+    (next, None)
 }
 
 /// Subagents still out, ignoring any whose stop was never seen.
@@ -164,11 +240,15 @@ pub fn decide(state: &State, now: &Snapshot, out: usize) -> (bool, &'static str)
     if now.handoff.is_none() {
         return (true, "handoff-missing");
     }
-    if !state.pending.is_empty() && out > 0 {
+    let strayed = state.reading.is_some() && !state.reads();
+    if (!state.pending.is_empty() || strayed) && out > 0 {
         return (false, "agents-out");
     }
     if !state.pending.is_empty() {
         return (true, "handoff-stale");
+    }
+    if strayed {
+        return (true, "read-only");
     }
 
     (false, "current")
@@ -250,6 +330,45 @@ before stopping, unless the owner asked for this repo to opt out.",
             listed(pending)
         ),
     }
+}
+
+const SWITCH: &str = "`heeded stream write` to go on in this checkout, or `heeded stream \
+start <branch>` for a worktree of its own, which is the one to take while another session \
+is at work here";
+
+/// What a read-only session is refused with at stop, having changed the
+/// repo: put it back, or own it.
+pub fn strayed_reason(reading: &Reading) -> String {
+    format!(
+        "This session is read only here, and it changed the repo. Put back what it changed; \
+anything worth keeping for now goes in {}, which git does not see. Or, if the user wants the \
+change kept, switch to write and hand it off: {SWITCH}.\nChanged:\n{}",
+        reading.scratch,
+        listed(&reading.changed)
+    )
+}
+
+/// What a session is told when it becomes read only, and at each start
+/// while it is.
+pub fn reading_note(scratch: &str) -> String {
+    format!(
+        "heeded: this session is read only in this checkout: it is here to look, to run \
+things and to answer, and it owes no handoff so long as it leaves the checkout as it found \
+it. Anything it writes goes in {scratch}, which git does not see and heeded throws away \
+once it has gone {SCRATCH_DAYS} days unwritten. Edits anywhere else in the repo are refused, \
+and so is a commit. A change one of its commands makes is asked for at stop: put it back. To \
+change the repo, when the user asks for that, switch to write first: {SWITCH}. From then on \
+the session owes a handoff as any other does."
+    )
+}
+
+/// What a read-only session is refused an edit or a commit with.
+pub fn reading_refusal(what: &str, scratch: &str) -> String {
+    format!(
+        "heeded: this session is read only here, and that rules out {what}. What it needs \
+to write goes in {scratch}. To change the repo, when the user asks for that, switch to \
+write first: {SWITCH}."
+    )
 }
 
 /// Told at each stop to the user of a session whose worktree was removed
@@ -542,6 +661,98 @@ mod tests {
 
         now.side = side("2");
         assert_eq!(track(&state, &now, edit(), false).0.pending.len(), 2);
+    }
+
+    fn reader(last: &Snapshot) -> State {
+        State {
+            reading: Some(Reading {
+                scratch: "s".into(),
+                ..Reading::default()
+            }),
+            ..open(last)
+        }
+    }
+
+    #[test]
+    fn track_holds_a_readers_change_until_it_is_put_back() {
+        let held = |state: &State| state.reading.as_ref().map(|reading| reading.changed.len());
+        let state = reader(&at(Some("a"), "x"));
+        assert!(state.reads());
+
+        // held, not journaled, and not owed a handoff
+        let (state, entry) = track(&state, &at(Some("a"), "y"), edit(), false);
+        assert_eq!(
+            (entry, held(&state), state.pending.len()),
+            (None, Some(1), 0)
+        );
+        assert!(!state.reads());
+        assert_eq!(decide(&state, &at(Some("a"), "y"), 0), (true, "read-only"));
+        assert_eq!(
+            decide(&state, &at(Some("a"), "y"), 1),
+            (false, "agents-out")
+        );
+
+        // further off, then back as it was found: it was never made
+        let (state, _) = track(&state, &at(Some("a"), "z"), edit(), false);
+        assert_eq!(held(&state), Some(2));
+        let (back, entry) = track(&state, &at(Some("a"), "x"), edit(), false);
+        assert_eq!((entry, held(&back)), (None, Some(0)));
+        assert_eq!(decide(&back, &at(Some("a"), "x"), 0), (false, "current"));
+
+        // the human's change is the human's, and journaled as ever
+        let (after, entry) = track(&back, &at(Some("a"), "h"), human(), false);
+        assert!(entry.is_some() && after.reads());
+
+        // switched to write, what it changed is owed like any other move
+        let mut writer = state.clone();
+        assert_eq!(writer.writes().len(), 2);
+        assert_eq!((writer.pending.len(), writer.reading.clone()), (2, None));
+        assert_eq!(
+            decide(&writer, &at(Some("a"), "z"), 0),
+            (true, "handoff-stale")
+        );
+
+        // a commit is a change too, and only the old HEAD undoes it
+        let on = |head: &str| Snapshot {
+            head: Some(head.to_string()),
+            ..at(Some("a"), "x")
+        };
+        let (moved, _) = track(&reader(&on("1")), &on("2"), edit(), true);
+        assert_eq!(held(&moved), Some(1));
+        assert!(track(&moved, &on("1"), edit(), true).0.reads());
+    }
+
+    #[test]
+    fn track_cannot_see_a_side_worktree_put_back() {
+        let mut now = at(Some("a"), "x");
+        let state = reader(&now);
+
+        now.side = Some(Side {
+            root: "w".into(),
+            tree: Some("1".into()),
+        });
+        let (state, _) = track(&state, &now, edit(), false);
+        let reading = state.reading.clone().unwrap();
+        assert_eq!((reading.changed.len(), reading.clean), (1, None));
+
+        // the checkout itself changing and changing back settles nothing
+        let (state, _) = track(&state, &at(Some("a"), "y"), edit(), false);
+        let (state, _) = track(&state, &at(Some("a"), "x"), edit(), false);
+        assert_eq!(state.reading.unwrap().changed.len(), 3);
+    }
+
+    #[test]
+    fn a_reader_with_a_debt_still_settles_it_with_a_handoff() {
+        let mut state = reader(&at(Some("a"), "x"));
+        state.pending.push(edit());
+
+        assert_eq!(
+            decide(&state, &at(Some("a"), "x"), 0),
+            (true, "handoff-stale")
+        );
+        let (state, entry) = track(&state, &at(Some("b"), "x"), edit(), false);
+        assert_eq!(entry.map(|entry| entry.handoff), Some(true));
+        assert!(state.pending.is_empty() && state.reads());
     }
 
     #[test]

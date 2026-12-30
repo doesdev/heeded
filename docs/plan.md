@@ -1,6 +1,6 @@
 # Plan: heeded as a portable workflow plugin
 
-Last updated: 2026-12-01T18:37Z
+Last updated: 2026-12-30T07:41Z
 
 ## Why this repo, why now
 
@@ -98,6 +98,12 @@ no bash and no Node, at about 11 ms a call where nothing is owed.
 - shared checkout (built, 0035): two sessions in one checkout
   each owe only what changed during their own tool calls, and
   the second is told to take a worktree
+- read only (built, 0042): a session that is only there to look
+  takes no worktree and owes no handoff. Its edits outside its
+  scratch folder are refused, a change one of its commands
+  makes is asked for at stop, and a writer beside it is judged as
+  if alone. `.scratch/<name>/` in the checkout ignores itself and is
+  swept after a week.
 - pre-edit: when the edit touches a trigger path (dependency
   manifests, migrations, public interface dirs), require a
   decision record newer than the plan, or block with a
@@ -221,6 +227,9 @@ One record each in `docs/decisions/`:
     Amends 0035 and 0037.
 41. 0041: a session whose worktree was removed goes back to the
     main checkout without a pass, owing what it owed. Amends 0037.
+42. 0042: `heeded stream read` and `/heeded:read` make a session
+    read only, with scratch git never sees; `heeded stream write`
+    switches it back. Amends 0035.
 
 ## Constraints added on 2026-10-09
 
@@ -347,6 +356,29 @@ guards it. Under Claude Code a session moved into a stream cannot
 write it with an edit tool at all, and has no command for it (0040). The candidates are a rule that only the main
 checkout writes the plan, or a plan per stream.
 
+## Built on 2026-12-30 in a cloud session, not yet run for real
+
+0042, read only. Andrew asked for it. Like the session of
+2026-12-01 this one had no handoff, so the list under Next
+session is as it was, with one item added. It is tested with
+replayed hook events and has never run under Claude Code or
+Cursor. To check on a real machine before trusting it:
+
+- that the `PostToolUse` for `heeded stream read` carries the
+  command, since the pass is only taken by a command that says
+  `stream read`
+- that an edit refused for a read-only session shows the model
+  the reason, with the scratch folder in it
+- that a session may write under `.scratch/` without Claude Code
+  asking, in the main checkout and after `EnterWorktree`
+- a read-only session and a writing one in the main checkout:
+  neither is told to take a worktree, the writer is still
+  refused for its own work, and the reader stops freely
+
+Open, and Andrew's to settle: whether a switch to write should
+need his OK from the guard, as `--discard` does. It does not now
+(0042 says why). And 7 days for scratch is a guess.
+
 ## Next session
 
 1. Read this file and `.heeded/handoff.md`.
@@ -368,6 +400,7 @@ checkout writes the plan, or a plan per stream.
 9. `permission.commit` by branch, if streams prove out: a
    stream commits freely and only the merge is asked (0035
    left it unbuilt).
+10. Run the four checks on 0042 above with it installed.
 
 ## On the work machine (Cursor)
 

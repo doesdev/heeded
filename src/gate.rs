@@ -14,8 +14,9 @@ use crate::notes::checkout_top;
 use crate::paths::{clean, within};
 use crate::presence::{Calls, Other, Presence};
 use crate::session::{
-    Entry, OUTSIDE, State, UNTRACKED, again_note, decide, directives_note, homeless_note,
-    leftover_note, live, notes_note, open, reason_for, shared_note, stream_note, to_move, track,
+    Entry, OUTSIDE, Reading, State, UNTRACKED, again_note, decide, directives_note, homeless_note,
+    leftover_note, listed, live, notes_note, open, reading_note, reason_for, shared_note,
+    strayed_reason, stream_note, to_move, track,
 };
 use crate::settings::{directives_of, oracle_of, settings_for};
 use crate::snapshot::{Snapshot, checkout_of, hash_file, moved, ours_of, project_side, snapshot};
@@ -91,6 +92,11 @@ impl Turn<'_> {
         state
     }
 
+    // as the session's state stands once this event has been answered
+    fn reads(&self) -> bool {
+        saved(self.store, &self.id).is_some_and(|state| state.reads())
+    }
+
     fn save(&self, state: &State) {
         self.store.save(
             &self.id,
@@ -158,7 +164,8 @@ impl Turn<'_> {
             .filter(|other| other.busy)
             .map(|other| other.name.clone())
             .collect();
-        if busy.is_empty() || state.warned || !state.stamped {
+        // one that is read only has been told what it may do here
+        if busy.is_empty() || state.warned || !state.stamped || state.reading.is_some() {
             return String::new();
         }
         self.save(&State {
@@ -198,6 +205,10 @@ impl Turn<'_> {
                 leftover_note(file, &left)
             },
             streams::brief(&self.now),
+            state
+                .reading
+                .as_ref()
+                .map_or_else(String::new, |reading| reading_note(&reading.scratch)),
             self.shared(&state),
         ];
         let context: Vec<String> = parts.into_iter().filter(|part| !part.is_empty()).collect();
@@ -236,8 +247,83 @@ impl Turn<'_> {
             }
             None => {}
         }
+        // whatever else changed since a read-only session last looked is
+        // someone else's doing
+        if let Some(reading) = &state.reading
+            && !self.strays(reading, &mv)
+        {
+            state.last.head = self.now.head.clone();
+            state.last.tree = self.now.tree.clone();
+        }
 
         self.settle(state, mv)
+    }
+
+    // can this call of a read-only session's have changed the repo. A
+    // command can, and alone in the checkout it was marked, so that only
+    // what changed while it ran is counted. An edit can if it was of a
+    // file in the repo and not in the session's scratch, which the guard
+    // refuses where the harness asks first. Beside a session that writes
+    // here there is no telling whose a change is, and it is the writer's
+    // to notice.
+    fn strays(&self, reading: &Reading, mv: &Entry) -> bool {
+        if !self.others.is_empty() {
+            return false;
+        }
+        if matches!(mv.tool.as_str(), "Bash" | "PowerShell") {
+            return true;
+        }
+        let scratch = within(Path::new(&self.now.root), Path::new(&reading.scratch));
+        let ours = mv.what == scratch || mv.what.starts_with(&format!("{scratch}/"));
+
+        !mv.what.is_empty() && !mv.what.starts_with("..") && !ours
+    }
+
+    // `heeded stream read` and `heeded stream write` each leave a pass for
+    // the checkout they were run in. The session whose command it was
+    // takes it: read only from here on, or back to writing, when what it
+    // changed while read only is owed like any other move. `heeded stream
+    // start` leaves the second as well: the guard runs before a session's
+    // first edit in its new worktree has moved it there.
+    fn switch(&self, state: State, event: &Event) {
+        let shell = matches!(event.tool.as_deref(), Some("Bash" | "PowerShell"));
+        let words: Vec<&str> = event
+            .input
+            .get("command")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .split_whitespace()
+            .collect();
+        let asked = |verb: &str| words.windows(2).any(|pair| pair == ["stream", verb]);
+        if !shell || event.agent.is_some() {
+            return;
+        }
+
+        let root = Path::new(&self.now.root);
+        let pass = |kind: &str| asked(kind).then(|| streams::take(root, kind)).flatten();
+        if let Some(scratch) =
+            pass(streams::READ).and_then(|pass| pass["scratch"].as_str().map(str::to_string))
+        {
+            let reading = Reading {
+                scratch,
+                ..state.reading.clone().unwrap_or_default()
+            };
+            self.save(&State {
+                reading: Some(reading),
+                ..state
+            });
+        } else if state.reading.is_some()
+            && (asked(streams::WRITE) || asked("start"))
+            && streams::take(root, streams::WRITE).is_some()
+        {
+            let mut state = state;
+            for held in state.writes() {
+                if self.now.journal.is_some() {
+                    self.log(&held);
+                }
+            }
+            self.save(&state);
+        }
     }
 
     // what the turn's end finds changed is settled; nothing is asked
@@ -246,7 +332,12 @@ impl Turn<'_> {
         // every call that began has ended, so with another session at
         // work here what changed since the last one is not this session's
         let done = self.calls.clear();
-        let state: State = if self.others.is_empty() {
+        // a read-only session is held to its own calls: what changed
+        // outside them is the human's, or a writer's
+        let reads = state.reading.is_some();
+        let state: State = if reads && (done || !self.others.is_empty()) {
+            self.adopt(state)
+        } else if self.others.is_empty() {
             self.settle(state, plain(UNTRACKED))
         } else if done {
             self.adopt(state)
@@ -273,11 +364,19 @@ impl Turn<'_> {
         }
 
         let file = self.now.file.as_deref();
+        let strayed = state.reading.as_ref().filter(|_| why == "read-only");
         if state.blocks >= MAX_BLOCKS {
-            let notice = format!(
-                "heeded: stopped without a handoff after {MAX_BLOCKS} refusals ({why}). {} is out of date.",
-                file.unwrap_or("It")
-            );
+            let notice = match strayed {
+                Some(reading) => format!(
+                    "heeded: a read-only session stopped after {MAX_BLOCKS} refusals with what \
+it changed still in the repo:\n{}",
+                    listed(&reading.changed)
+                ),
+                None => format!(
+                    "heeded: stopped without a handoff after {MAX_BLOCKS} refusals ({why}). {} is out of date.",
+                    file.unwrap_or("It")
+                ),
+            };
             return Outcome {
                 notice: Some(notice),
                 ..Outcome::default()
@@ -285,7 +384,10 @@ impl Turn<'_> {
         }
 
         let stamp = self.now.main.as_deref().unwrap_or(&self.now.root);
-        let mut refusal = reason_for(why, stamp, file.unwrap_or("undefined"), &state.pending);
+        let mut refusal = match strayed {
+            Some(reading) => strayed_reason(reading),
+            None => reason_for(why, stamp, file.unwrap_or("undefined"), &state.pending),
+        };
         if state.blocks > 0 {
             refusal = format!("{refusal}\n{}", again_note(MAX_BLOCKS - state.blocks - 1));
         }
@@ -436,8 +538,9 @@ fn opened(saved: Option<&State>, event: &Event, now: &mut Snapshot) -> bool {
 
 /// Before a tool call: marks it as begun. With another session at work
 /// in the same checkout the mark holds how the repo looks, which costs a
-/// `git status`; alone it costs none. Never writes the session's state: a
-/// hook after another call may be writing it.
+/// `git status`; alone it costs none, but for a command of a read-only
+/// session. Never writes the session's state: a hook after another call
+/// may be writing it.
 pub fn before(store: &Store, event: &Event) {
     let id = event.id.as_deref().unwrap_or("undefined");
     let Some(state) = saved(store, id).filter(|state| state.stamped) else {
@@ -456,7 +559,17 @@ pub fn before(store: &Store, event: &Event) {
         (None, None) => (event.dir.as_str(), state.last.root.clone()),
     };
     let others = Presence::new(store.dir(), &root).others(id, now_ms());
-    let mark = (!others.is_empty())
+    // a read-only session is held to what changes while a command of its
+    // own runs, so alone it is the command that is measured. Beside a
+    // writer it is held to nothing, and has no use for the mark unless it
+    // still owes a handoff from before.
+    let shell = matches!(event.tool.as_deref(), Some("Bash" | "PowerShell"));
+    let wanted = match (&state.reading, others.is_empty()) {
+        (Some(_), true) => shell,
+        (Some(_), false) => !state.pending.is_empty(),
+        (None, alone) => !alone,
+    };
+    let mark = wanted
         .then(|| snapshot(Path::new(dir), event.cwd.as_deref()).ok())
         .flatten();
     Calls::new(store.dir(), id).begin(&call_of(event), mark.as_ref());
@@ -498,6 +611,11 @@ pub fn handle(store: &Store, home: &Path, event: &Event) -> Result<Outcome, Stri
         state.checkout = to.clone();
         state.last = now.clone();
         state.stamped = now.handoff.is_some();
+        // read only is what a session is in one checkout: it ends with the
+        // move, and what it changed there is owed like anything else
+        for held in state.writes() {
+            journal.append(&line_of(Some(&id), &held));
+        }
         match how {
             Move::In(was) => {
                 if let Some(was) = was.as_deref().filter(|was| was.root == now.root) {
@@ -572,7 +690,7 @@ pub fn handle(store: &Store, home: &Path, event: &Event) -> Result<Outcome, Stri
             let wrote = matches!(tool, "Edit" | "Write")
                 && turn.now.file.is_some()
                 && ours_of(&turn.now).first() == Some(&mv.what);
-            turn.tool(
+            let state = turn.tool(
                 &call_of(event),
                 Entry {
                     agent: event.agent.clone(),
@@ -580,6 +698,7 @@ pub fn handle(store: &Store, home: &Path, event: &Event) -> Result<Outcome, Stri
                 },
                 wrote,
             );
+            turn.switch(state, event);
             Outcome::default()
         }
         Some("agent-start") => turn.agent(agent, true),
@@ -598,7 +717,10 @@ pub fn handle(store: &Store, home: &Path, event: &Event) -> Result<Outcome, Stri
     if turn.now.notes.is_some() {
         let let_go = name == Some("stop") && outcome.refusal.is_none();
         let resting = let_go || matches!(name, Some("start" | "pause"));
-        presence.mark(&turn.id, now_ms(), resting);
+        // one that is read only, and has kept to it, changes nothing here:
+        // to the others it is as if it were not there
+        let reads = turn.reads();
+        presence.mark(&turn.id, now_ms(), resting, reads);
     }
 
     Ok(outcome)

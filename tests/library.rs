@@ -280,7 +280,7 @@ fn settings_layer_the_repo_over_the_user_over_the_defaults() {
             "permission": { "commit": "ask", "push": "allow" },
             "identity": { "name": "", "email": "a@c.dev", "attribution": "any" },
             "checks": { "oracle": "npm run check", "changelog": false, "quiet": [] },
-            "streams": { "worktrees": "" },
+            "streams": { "worktrees": "", "scratch": "" },
             "debug": { "trace": "" },
             "directives": {}
         })

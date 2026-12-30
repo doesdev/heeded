@@ -15,6 +15,7 @@ use crate::git::{git, root_and_common};
 use crate::harness::{Event, Outcome};
 use crate::notes::{apart_of, notes_of, project_of};
 use crate::paths::{resolve, within};
+use crate::session::{Reading, State, reading_refusal};
 use crate::settings::{get_str, settings_files, settings_for};
 use crate::snapshot::fingerprint;
 use crate::store::Store;
@@ -262,6 +263,16 @@ line, run the same command again."
         ))
     }
 
+    // what a read-only session reads under, and the worktree it is kept
+    // in. A subagent's events come under its session's id, so it is bound
+    // by the same.
+    fn reading(&self, event: &Event) -> Option<(Reading, Option<String>)> {
+        let saved = self.store.load(event.id.as_deref()?)?;
+        let state: State = serde_json::from_value(saved).ok()?;
+
+        Some((state.reading?, state.checkout))
+    }
+
     // a subagent's ask never reaches the owner (gazelle saw a background
     // one's commit go straight through), so it is refused and sent back
     pub fn check(&self, event: &Event) -> Outcome {
@@ -285,16 +296,34 @@ the main session will ask."
         };
 
         let tool = event.tool.as_deref().unwrap_or("");
+        let here = std::env::current_dir().unwrap_or_default();
+        let named = |key: &str| {
+            event
+                .input
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|file| !file.is_empty())
+                .map(|file| resolve(&here, file))
+        };
+        // read only: an edit anywhere in the repo but the session's
+        // scratch is refused before it is made
+        let target = match tool {
+            "Edit" | "Write" => named("file_path"),
+            "NotebookEdit" => named("notebook_path"),
+            _ => None,
+        };
+        if let (Some(file), Some((reading, kept))) = (&target, self.reading(event)) {
+            let kept = kept.as_deref().map(Path::new);
+            let ours = inside(&root, file) || kept.is_some_and(|kept| inside(kept, file));
+            if ours && !inside(Path::new(&reading.scratch), file) {
+                return Outcome::deny(reading_refusal(
+                    &format!("a change to {}", file.display()),
+                    &reading.scratch,
+                ));
+            }
+        }
         if tool == "Edit" || tool == "Write" {
-            let here = std::env::current_dir().unwrap_or_default();
-            let file = resolve(
-                &here,
-                event
-                    .input
-                    .get("file_path")
-                    .and_then(Value::as_str)
-                    .unwrap_or(""),
-            );
+            let file = named("file_path").unwrap_or_else(|| here.clone());
             let ours = settings_files(&root, self.home);
 
             return if ours
@@ -362,6 +391,16 @@ install --path` in a checkout). If the command is missing, stop and tell the own
             .collect();
         if own.is_empty() {
             return Outcome::default();
+        }
+
+        // a commit is a change, and so is a stream merged into the main
+        // checkout: neither is for a session that is read only
+        let commits = own.iter().any(|act| matches!(*act, "commit" | "land"));
+        if commits
+            && stamped.is_some()
+            && let Some((reading, _)) = self.reading(event)
+        {
+            return Outcome::deny(reading_refusal("a commit", &reading.scratch));
         }
 
         let repo = stamped.unwrap_or(repo);

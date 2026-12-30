@@ -2,6 +2,30 @@
 
 ## [Unreleased]
 
+### Added
+
+- `/heeded:read` makes a session read only: no worktree, no branch
+  and no handoff, for questions, a look around or a review of what
+  is checked out. It owes nothing so long as it leaves the checkout
+  as it found it.
+- `heeded stream read [name]` is the command under it. An edit
+  outside the session's scratch folder, or a commit, is refused
+  before it is made. A change one of its commands makes is asked
+  for at stop until it is put back.
+- A read-only session writes throwaway files in `.scratch/<name>/`,
+  which git never sees. Scratch nothing was written in for 7 days is
+  removed by the next `heeded stream read`, and `heeded streams`
+  lists what is there. `streams.scratch` names another folder.
+- `heeded stream write` switches a read-only session to write in the
+  same checkout, and `heeded stream start <branch>` gives it a
+  worktree. Either way it owes a handoff from then on.
+
+### Changed
+
+- A session that is read only can run beside one that is writing in
+  the same checkout. Neither is told to take a worktree, and the
+  writer is judged as if it were alone.
+
 ## [0.21.1] - 2026-12-24
 
 ### Changed

@@ -13,7 +13,7 @@ pub fn defaults() -> Value {
         "permission": { "commit": "ask", "push": "ask" },
         "identity": { "name": "", "email": "", "attribution": "any" },
         "checks": { "oracle": ORACLE, "changelog": false, "quiet": [] },
-        "streams": { "worktrees": "" },
+        "streams": { "worktrees": "", "scratch": "" },
         "debug": { "trace": "" },
         "directives": {}
     })

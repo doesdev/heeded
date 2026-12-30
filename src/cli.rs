@@ -7,14 +7,16 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use crate::clock::{iso, minute, now_ms};
-use crate::consts::{DECISIONS, MARKER, NOTES, ORACLE, REWORK, SETTINGS, home_dir};
+use crate::consts::{
+    DECISIONS, MARKER, NOTES, ORACLE, REWORK, SCRATCH, SCRATCH_DAYS, SETTINGS, home_dir,
+};
 use crate::git::{git, root_of, worktrees};
 use crate::journal::{Journal, since_handoff};
 use crate::notes::{notes_of, place_of};
 use crate::paths::{native, resolve, within};
 use crate::rework::{CLASSES, OUTCOMES, check_rework};
 use crate::scaffold::{described, scaffold};
-use crate::session::{listed_values, stream_note};
+use crate::session::{listed_values, reading_note, stream_note};
 use crate::settings::{
     defaults, directives_of, get_str, oracle_of, read_json, settings_for, user_settings,
 };
@@ -31,7 +33,8 @@ Usage: heeded <command> [dir] [options]
   moves    what changed since the last handoff
   handoff  write this checkout's handoff
   streams  the lines of work under way, one per worktree
-  stream   start a stream in a worktree, land it, or close it unmerged
+  stream   start a stream in a worktree, land it, or close it unmerged;
+           or make a session read only, with no worktree at all
   decision start the next decision record
   retro    log how a finished task turned out
   config   step through your settings, global or for this repo
@@ -92,18 +95,23 @@ fn help_for(topic: &str) -> Option<String> {
   in is a stream, named for its branch, with a handoff and journal of
   its own. For each: its branch and folder, its handoff, the moves
   since, and the files it changed that the main checkout does not
-  have. Then the files changed in more than one place.
+  have. Then the files changed in more than one place, and the
+  scratch folders read-only sessions have left.
 
   --drop removes a stream once its branch is merged into the main
   checkout's or is gone: its worktree and its branch, where git agrees
   they hold nothing more, then its folder. Carry what its handoff
   leaves open into the project's handoff first."
             .to_string(),
-        "stream" => "heeded stream start <branch> [--from <ref>]
+        "stream" => format!(
+            "heeded stream start <branch> [--from <ref>]
 heeded stream land [name]
 heeded stream close [name] [--discard]
+heeded stream read [name]
+heeded stream write
 
-  The ends of a stream's life, for a session to run.
+  The ends of a stream's life, for a session to run, and the lighter
+  thing for a session that is only there to look.
 
   start makes a worktree on <branch> under the main checkout, or finds
   the one the branch has. A branch that is new here starts at --from,
@@ -133,8 +141,27 @@ heeded stream close [name] [--discard]
   stream's name, it clears the stream away. In the stream's worktree it
   marks it, and heeded streams --drop finishes once the session has
   left. A stream nobody handed off in leaves the project nothing to
-  record."
-            .to_string(),
+  record.
+
+  read makes the session that runs it read only in the checkout it is
+  in, for questions, a look around, a review of what is checked out.
+  No worktree, no branch, no handoff: it owes nothing so long as it
+  leaves the checkout as it found it. What it writes goes in a scratch
+  folder of its own, [name] or the time, under streams.scratch
+  ({SCRATCH} unless you set it), which ignores itself; scratch not
+  written to for {SCRATCH_DAYS} days is thrown away by the next read. An
+  edit anywhere else in the repo is refused before it is made, and so
+  is a commit. A change one of its commands makes is asked for at
+  stop: put it back, or switch. What changes at any other time is
+  taken for yours. Beside a session that is writing in the same
+  checkout the two do not get in each other's way.
+
+  write switches a read-only session back, in the same checkout: from
+  its next move it owes that checkout's handoff as any session does,
+  also for what it changed while read only. start does the same and
+  gives it a worktree of its own, which is the one to take while
+  another session is writing here."
+        ),
         "decision" => "heeded decision <title> [--from <file>]
 
   Starts the next decision record in the notes of the repo you are
@@ -417,7 +444,30 @@ fn board(root: &Path, args: &Args) -> Result<(), String> {
     println!("  Handoff: {}", now.file.as_deref().unwrap_or_default());
     println!("{}", streams::board(&main));
 
+    let scratch = streams::scratch_board(&main, &scratch_in(&main)?);
+    if !scratch.is_empty() {
+        println!(
+            "Scratch from read-only sessions, thrown away once {SCRATCH_DAYS} days unwritten:"
+        );
+        for line in scratch {
+            println!("{line}");
+        }
+    }
+
     Ok(())
+}
+
+// the folder scratch goes under in the checkout at `root`, by the
+// settings of the marker in force there
+fn scratch_in(root: &Path) -> Result<String, String> {
+    let held = stamped(root)?
+        .stamp
+        .map_or_else(|| root.to_path_buf(), PathBuf::from);
+    let said = settings_for(&held, &home_dir());
+
+    Ok(streams::scratch_folder(get_str(
+        &said, "streams", "scratch",
+    )))
 }
 
 // `heeded stream start <branch>` and `heeded stream land [name]`: the two
@@ -435,6 +485,8 @@ fn stream(root: &Path, args: &Args) -> Result<(), String> {
             let claude = std::env::var_os("CLAUDECODE").is_some_and(|set| !set.is_empty());
             let folder = streams::worktrees_folder(get_str(&said, "streams", "worktrees"), claude);
             let tree = streams::start(&main, branch, &folder, args.value("from"))?;
+            // a read-only session that asked for this is to write
+            streams::write(root);
             let now = stamped(&tree)?;
             let stamp = now.stamp.as_deref().unwrap_or(&now.root);
             let settings = settings_for(Path::new(stamp), &home_dir());
@@ -506,6 +558,38 @@ stream's folder.",
                     done.name
                 );
             }
+            Ok(())
+        }
+        (Some("read"), name) if word(3).is_none() => {
+            let done = streams::read(root, &scratch_in(root)?, name)?;
+            let scratch = done.scratch.display().to_string();
+
+            println!("Read only: this session, in {}.", root.display());
+            println!("Scratch: {scratch}");
+            for gone in &done.swept {
+                println!("removed {gone}, not written to for {SCRATCH_DAYS} days");
+            }
+            println!("{}", reading_note(&scratch));
+            Ok(())
+        }
+        (Some("write"), None) => {
+            let now = stamped(root)?;
+            if !streams::write(root) {
+                return Err(format!(
+                    "{} is not a checkout heeded can leave a note in: it has no git folder \
+of its own.",
+                    root.display()
+                ));
+            }
+
+            println!(
+                "Write: a read-only session that ran this writes in {} again from its next \
+move. It owes {} for what it changes from here on, and for anything it changed while read \
+only and did not put back. A session that was not read only is as it was.\nIf another \
+session is writing in this checkout, take a worktree instead: heeded stream start <branch>.",
+                root.display(),
+                now.file.as_deref().unwrap_or("the handoff")
+            );
             Ok(())
         }
         _ => Err(help_for("stream").unwrap_or_default()),

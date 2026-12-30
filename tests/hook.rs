@@ -575,6 +575,42 @@ fn the_same_gate_runs_from_cursor_shaped_hook_calls() {
         json!({ "file_path": repo.join(HANDOFF).display().to_string() }),
     );
     assert_eq!(call("stop", json!({})).json(), json!({}));
+
+    // read only, from a shell command as Cursor reports one. Cursor asks
+    // before a command and not before an edit, so a stray edit is found
+    // at stop and not refused beforehand.
+    let shell = |command: &str| {
+        call(
+            "postToolUse",
+            json!({ "tool_name": "Shell", "tool_input": { "command": command } }),
+        )
+    };
+    assert_eq!(lab.bin(&repo, &["stream", "read", "ask"]).status, 0);
+    shell("heeded stream read ask");
+    write(&repo, ".scratch/ask/a.txt", "a\n");
+    call(
+        "afterFileEdit",
+        json!({ "file_path": repo.join(".scratch/ask/a.txt").display().to_string() }),
+    );
+    assert_eq!(call("stop", json!({})).json(), json!({}));
+    let commit = call(
+        "beforeShellExecution",
+        json!({ "command": "git commit -m x" }),
+    )
+    .json();
+    assert_eq!(commit["permission"], json!("deny"));
+    write(&repo, "stray.txt", "stray\n");
+    call(
+        "afterFileEdit",
+        json!({ "file_path": repo.join("stray.txt").display().to_string() }),
+    );
+    let refused = call("stop", json!({ "status": "completed", "loop_count": 0 })).json();
+    let said = refused["followup_message"].as_str().unwrap();
+    assert!(said.contains("read only here, and it changed the repo"));
+    assert!(said.contains("- Write stray.txt"));
+    std::fs::remove_file(repo.join("stray.txt")).unwrap();
+    shell("rm stray.txt");
+    assert_eq!(call("stop", json!({})).json(), json!({}));
 }
 
 // the shapes are the ones captured from real Cursor sessions (0038)
@@ -2188,4 +2224,280 @@ fn the_changelog_reminder_believes_a_command_that_writes_and_stages_it() {
     let (verdict, why) = bash("git add -A && git commit -m a");
     assert_eq!(verdict.as_deref(), Some("deny"));
     assert!(why.contains("before the command runs"));
+}
+
+// a shell command of the session's, as the hook after it sees it
+fn shell(session: &Session, command: &str, said: &str) -> Ran {
+    let input = json!({ "command": command, "description": said });
+
+    session.hook(
+        "PostToolUse",
+        json!({ "tool_name": "Bash", "tool_input": input }),
+    )
+}
+
+// the session runs `heeded stream read`; its scratch
+fn reads(lab: &Lab, session: &Session, name: &str) -> std::path::PathBuf {
+    let ran = lab.bin(&session.repo, &["stream", "read", name]);
+    assert_eq!(ran.status, 0, "{}", ran.stderr);
+    shell(
+        session,
+        &format!("heeded stream read {name}"),
+        "Go read only",
+    );
+
+    session.repo.join(".scratch").join(name)
+}
+
+fn pre(session: &Session, tool: &str, input: serde_json::Value) -> (Option<String>, String) {
+    let ran = session.hook(
+        "PreToolUse",
+        json!({ "tool_name": tool, "tool_input": input }),
+    );
+    assert_eq!(ran.status, 0);
+
+    decision(&ran)
+}
+
+fn pre_edit(session: &Session, file: &std::path::Path) -> (Option<String>, String) {
+    pre(
+        session,
+        "Edit",
+        json!({ "file_path": file.display().to_string() }),
+    )
+}
+
+#[test]
+fn a_read_only_session_owes_nothing_and_writes_only_its_scratch() {
+    let lab = Lab::new("reads");
+    let session = lab.started(true);
+    let repo = &session.repo;
+    let deny = Some("deny".to_string());
+    let scratch = reads(&lab, &session, "looking");
+
+    // scratch is not work: git does not see it, and nothing is logged
+    session.edit(".scratch/looking/notes.md", "found it\n");
+    session.bash("Dump a table", || {
+        write(repo, ".scratch/looking/table.txt", "1\n")
+    });
+    assert_eq!(session.stop().status, 0);
+    assert!(session.journal().is_empty());
+    assert!(git_out(repo, &["status", "--porcelain"]).is_empty());
+
+    // an edit anywhere else in the repo is refused before it is made, a
+    // notebook's and a commit too; outside the repo is not heeded's say
+    let (said, why) = pre_edit(&session, &repo.join("lib").join("a.js"));
+    assert_eq!(said, deny);
+    assert!(why.contains("read only") && why.contains(&scratch.display().to_string()));
+    assert!(why.contains("heeded stream write") && why.contains("heeded stream start <branch>"));
+    assert_eq!(pre_edit(&session, &repo.join(HANDOFF)).0, deny);
+    assert_eq!(pre_edit(&session, &scratch.join("more.md")).0, None);
+    assert_eq!(pre_edit(&session, &lab.tmp.join("elsewhere.md")).0, None);
+    let book = json!({ "notebook_path": repo.join("a.ipynb").display().to_string() });
+    assert_eq!(pre(&session, "NotebookEdit", book).0, deny);
+    let commit = pre(&session, "Bash", json!({ "command": "git commit -m x" }));
+    assert_eq!(commit.0, deny);
+    assert!(commit.1.contains("rules out a commit"));
+    assert_eq!(
+        pre(&session, "Bash", json!({ "command": "npm run check" })).0,
+        None
+    );
+
+    // a change made some other way is asked for at stop, and is no move
+    // in the journal: put back, it was never made
+    session.bash("Dump it", || write(repo, "out.txt", "1\n"));
+    let refused = session.stop();
+    assert_eq!(refused.status, 2);
+    assert!(
+        refused
+            .stderr
+            .contains("read only here, and it changed the repo")
+    );
+    assert!(refused.stderr.contains("- Bash Dump it"));
+    assert!(refused.stderr.contains(&scratch.display().to_string()));
+    assert!(session.journal().is_empty());
+    session.bash("Move it to scratch", || {
+        std::fs::rename(repo.join("out.txt"), scratch.join("out.txt")).unwrap()
+    });
+    assert_eq!(session.stop().status, 0);
+
+    // it is held to what changes while a command of its own runs, and
+    // to nothing else: someone editing by hand beside it is not its doing
+    session.prompt();
+    write(repo, "by-hand.txt", "1\n");
+    session.call("c1", "Bash", json!({ "description": "Search" }), || {});
+    write(repo, "by-hand.txt", "2\n");
+    session.edit(".scratch/looking/notes.md", "found more\n");
+    write(repo, "by-hand.txt", "3\n");
+    assert_eq!(session.stop().status, 0);
+    session.prompt();
+    session.call("c2", "Bash", json!({ "description": "Build" }), || {
+        write(repo, "built.txt", "1\n")
+    });
+    let refused = session.stop();
+    assert_eq!(refused.status, 2);
+    assert!(refused.stderr.ends_with("Changed:\n- Bash Build\n"));
+    session.call("c3", "Bash", json!({ "description": "Clean" }), || {
+        std::fs::remove_file(repo.join("built.txt")).unwrap()
+    });
+    assert_eq!(session.stop().status, 0);
+    std::fs::remove_file(repo.join("by-hand.txt")).unwrap();
+
+    // it is told again at a start, as after its context is compacted
+    let told = session.start().stdout;
+    assert!(told.contains("this session is read only in this checkout"));
+    assert!(told.contains(&scratch.display().to_string()));
+
+    // switched to write, it owes the handoff for what it changed while
+    // read only and had not put back, and may edit again
+    session.bash("Dump it again", || write(repo, "out.txt", "2\n"));
+    assert_eq!(lab.bin(repo, &["stream", "write"]).status, 0);
+    shell(&session, "heeded stream write", "Switch to write");
+    assert_eq!(pre_edit(&session, &repo.join("lib").join("a.js")).0, None);
+    let refused = session.stop();
+    assert_eq!(refused.status, 2);
+    assert!(refused.stderr.contains(&native(repo, HANDOFF)));
+    assert!(refused.stderr.contains("- Bash Dump it again"));
+    // (the first line is the file changed by hand, found between turns)
+    assert_eq!(
+        moves(&session.journal()),
+        vec![pair("outside", ""), pair("Bash", "Dump it again")]
+    );
+    session.edit(HANDOFF, "# Handoff\n\nDumped it.\n");
+    assert_eq!(session.stop().status, 0);
+    assert!(!session.start().stdout.contains("read only"));
+}
+
+#[test]
+fn a_pass_to_read_is_taken_only_by_the_session_that_asked() {
+    let lab = Lab::new("asked");
+    let session = lab.started(true);
+    let repo = &session.repo;
+
+    // someone runs the command in a terminal: no session's command was it
+    assert_eq!(lab.bin(repo, &["stream", "read"]).status, 0);
+    shell(&session, "cargo test", "Run the tests");
+    assert_eq!(pre_edit(&session, &repo.join("a.js")).0, None);
+    // nor is a subagent's the session's to be bound by
+    session.hook(
+        "PostToolUse",
+        json!({
+            "tool_name": "Bash",
+            "agent_id": "a1",
+            "tool_input": { "command": "heeded stream read" }
+        }),
+    );
+    assert_eq!(pre_edit(&session, &repo.join("a.js")).0, None);
+
+    // a command that failed left no pass, whatever the session ran
+    write(
+        repo,
+        MARKER,
+        "{ \"notes\": \".heeded\", \"streams\": { \"scratch\": \"../out\" } }\n",
+    );
+    let other = lab.session(repo, "other");
+    other.start();
+    shell(&session, "heeded stream read", "Take it");
+    assert_ne!(lab.bin(repo, &["stream", "read"]).status, 0);
+    shell(&other, "heeded stream read", "Go read only");
+    assert_eq!(pre_edit(&other, &repo.join("a.js")).0, None);
+    assert_eq!(
+        pre_edit(&session, &repo.join("a.js")).0,
+        Some("deny".to_string())
+    );
+}
+
+#[test]
+fn a_read_only_session_and_one_that_writes_share_a_checkout_untroubled() {
+    let lab = Lab::new("beside");
+    let writer = lab.started(true);
+    let reader = lab.session(&writer.repo, "reader");
+    reader.start();
+    reads(&lab, &reader, "beside");
+
+    // neither is told to take a worktree, whichever is mid-turn
+    writer.prompt();
+    assert_eq!(reader.prompt().stdout, "");
+    assert_eq!(writer.prompt().stdout, "");
+
+    // what changes while the reader runs something is not held against
+    // it: there is no telling whose it is, and the writer owes it
+    writer.writes("w1", "a.txt", "a\n");
+    reader.call(
+        "r1",
+        "Bash",
+        json!({ "description": "Run the tests" }),
+        || write(&writer.repo, "b.txt", "b\n"),
+    );
+    assert_eq!(reader.stop().status, 0);
+    let refused = writer.stop();
+    assert_eq!(refused.status, 2);
+    assert!(refused.stderr.contains("- Edit a.txt"));
+    writer.writes("w2", HANDOFF, "# Handoff\n\nAdded a and b.\n");
+    assert_eq!(writer.stop().status, 0);
+    assert_eq!(reader.stop().status, 0);
+
+    // each is judged as if alone: no call is marked with how the repo
+    // looked, which costs a git status, though the other is mid-turn
+    writer.prompt();
+    reader.prompt();
+    for (session, call) in [(&writer, "w3"), (&reader, "r2")] {
+        let begun = json!({ "tool_name": "Bash", "tool_use_id": call, "tool_input": {} });
+        session.hook("PreToolUse", begun.clone());
+        let mark = lab
+            .state
+            .join(format!("calls-{}", session.id.replace('-', "_")))
+            .join(format!("{call}.json"));
+        assert_eq!(read(&mark), "null", "{call}");
+        session.hook("PostToolUse", begun);
+    }
+    assert_eq!(writer.stop().status, 0);
+    assert_eq!(reader.stop().status, 0);
+
+    // with the writer gone quiet the reader is alone, and held to its own
+    reader.prompt();
+    reader.bash("Dump it", || write(&writer.repo, "out.txt", "1\n"));
+    assert_eq!(reader.stop().status, 2);
+    // and, having changed the checkout, is someone the writer must know of
+    let told = writer.prompt().stdout;
+    assert!(told.contains("another session (reader)"), "{told}");
+}
+
+#[test]
+fn a_read_only_session_that_takes_a_worktree_writes_there() {
+    let lab = Lab::new("promoted");
+    let repo = lab.repo(false);
+    assert_eq!(lab.bin(&repo, &["init"]).status, 0);
+    let session = lab.session(&repo, "asker");
+    session.start();
+    reads(&lab, &session, "asking");
+    let tree = repo.join(".worktrees").join("fix");
+    let at = |event: &str, extra: serde_json::Value| {
+        let mut input = json!({ "cwd": tree.display().to_string() });
+        input
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        session.hook(event, input)
+    };
+
+    // its first act in the worktree may be an edit, which the guard sees
+    // before any hook has moved the session there
+    assert_eq!(lab.bin(&repo, &["stream", "start", "fix"]).status, 0);
+    shell(&session, "heeded stream start fix", "Start the stream");
+    let file = tree.join("fix.txt").display().to_string();
+    let edit = json!({ "tool_name": "Write", "tool_input": { "file_path": file } });
+    assert_eq!(decision(&at("PreToolUse", edit.clone())).0, None);
+    write(&tree, "fix.txt", "fixed\n");
+    at("PostToolUse", edit);
+
+    let refused = at("Stop", json!({}));
+    assert_eq!(refused.status, 2);
+    assert!(
+        refused
+            .stderr
+            .contains(&native(&repo, ".heeded/streams/fix/handoff.md"))
+    );
+    assert!(refused.stderr.contains("- Write fix.txt"));
+    assert!(!at("SessionStart", json!({})).stdout.contains("read only"));
 }

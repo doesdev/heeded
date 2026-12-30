@@ -9,6 +9,10 @@ pub const JOURNAL: &str = "journal.jsonl";
 pub const REWORK: &str = "rework.jsonl";
 pub const STREAMS: &str = "streams";
 pub const STREAM: &str = "stream.json";
+/// Where a read-only session's throwaway files go, unless `streams.scratch`
+/// says otherwise, and how long one is kept after it was last written to.
+pub const SCRATCH: &str = ".scratch";
+pub const SCRATCH_DAYS: u64 = 7;
 pub const DECISIONS: &str = "decisions";
 pub const SETTINGS: &str = "config.json";
 pub const ORACLE: &str = "npm run check";

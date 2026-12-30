@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use crate::clock::{iso, minute, now_ms};
-use crate::consts::{HANDOFF, JOURNAL, STREAM, STREAMS};
+use crate::consts::{HANDOFF, JOURNAL, SCRATCH, SCRATCH_DAYS, STREAM, STREAMS};
 use crate::git::{Tree, git, root_and_main, worktrees};
 use crate::journal::{Journal, since_handoff};
 use crate::notes::{linked, place_of, slug};
@@ -774,29 +774,52 @@ pub fn leaving(handoff: &Path, name: &str) -> Option<String> {
 const PASS_TTL: u64 = 10 * 60 * 1000;
 pub const ENTER: &str = "enter";
 pub const LEAVE: &str = "leave";
+/// The passes that change what a session is in the checkout it is in,
+/// and not which one: read only, and back to writing.
+pub const READ: &str = "read";
+pub const WRITE: &str = "write";
 
-fn pass_file(common: &Path, kind: &str, own: &Path) -> Option<PathBuf> {
+// a checkout's own git folder and the one its repo shares, which for the
+// main checkout are the same folder. No git.
+fn git_folders(tree: &Path) -> Option<(PathBuf, PathBuf)> {
+    linked(tree).or_else(|| {
+        let own = tree.join(".git");
+
+        own.is_dir().then(|| (own.clone(), own))
+    })
+}
+
+fn pass_file(tree: &Path, kind: &str) -> Option<PathBuf> {
+    let (own, common) = git_folders(tree)?;
     let id = own.file_name()?.to_string_lossy().into_owned();
 
     Some(common.join("heeded").join(format!("{kind}-{id}")))
 }
 
-// `was` is how the checkout looked when the pass was left, so that what
-// the session does on its way in is counted as its own
-fn leave_pass(tree: &Path, kind: &str, was: Option<&Snapshot>) {
-    let Some(file) = linked(tree).and_then(|(own, common)| pass_file(&common, kind, &own)) else {
-        return;
+// leaves a pass that holds `said`. Was it left.
+fn leave(tree: &Path, kind: &str, said: Value) -> bool {
+    let Some(file) = pass_file(tree, kind) else {
+        return false;
     };
     if let Some(dir) = file.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let _ = std::fs::write(file, json!({ "at": now_ms(), "was": was }).to_string());
+    let mut pass = said;
+    pass["at"] = json!(now_ms());
+
+    std::fs::write(file, pass.to_string()).is_ok()
 }
 
-/// Takes the pass of `kind` for the linked worktree at `tree`, if a fresh
-/// one is there, and gives what it holds. A pass is used once.
-pub fn take_pass(tree: &Path, kind: &str) -> Option<Option<Snapshot>> {
-    let file = linked(tree).and_then(|(own, common)| pass_file(&common, kind, &own))?;
+// `was` is how the checkout looked when the pass was left, so that what
+// the session does on its way in is counted as its own
+fn leave_pass(tree: &Path, kind: &str, was: Option<&Snapshot>) {
+    leave(tree, kind, json!({ "was": was }));
+}
+
+/// Takes the pass of `kind` for the checkout at `tree`, if a fresh one is
+/// there, and gives everything it holds. A pass is used once.
+pub fn take(tree: &Path, kind: &str) -> Option<Value> {
+    let file = pass_file(tree, kind)?;
     let text = std::fs::read_to_string(&file).ok()?;
     let _ = std::fs::remove_file(&file);
     let pass: Value = serde_json::from_str(&text).ok()?;
@@ -804,7 +827,163 @@ pub fn take_pass(tree: &Path, kind: &str) -> Option<Option<Snapshot>> {
         .as_u64()
         .is_some_and(|at| now_ms() < at + PASS_TTL);
 
-    fresh.then(|| serde_json::from_value(pass["was"].clone()).ok())
+    fresh.then_some(pass)
+}
+
+/// Takes the pass of `kind` for the linked worktree at `tree`, and gives
+/// how the worktree looked when it was left.
+pub fn take_pass(tree: &Path, kind: &str) -> Option<Option<Snapshot>> {
+    take(tree, kind).map(|pass| serde_json::from_value(pass["was"].clone()).ok())
+}
+
+// read only: a session that is in a checkout to look, and leaves nothing.
+// It has no worktree, no branch and no handoff. What it does have is a
+// folder for throwaway files, which git does not see.
+
+const SCRATCH_TTL: u64 = SCRATCH_DAYS * 24 * 60 * 60 * 1000;
+// what the folder scratch goes under ignores itself with. Its first line
+// is how heeded knows the folder for one it made: a private notes folder
+// ignores itself too, and must never be swept.
+const SCRATCH_IGNORE: &str = "# heeded: scratch from read-only sessions. \
+Whatever is in here is thrown away in time.\n*\n";
+
+/// The folder, inside a checkout, that scratch goes under: the owner's
+/// `streams.scratch`, else one named for what it holds.
+pub fn scratch_folder(said: &str) -> String {
+    let said = said.trim().trim_matches(['/', '\\']);
+
+    if said.is_empty() {
+        SCRATCH.to_string()
+    } else {
+        said.replace('\\', "/")
+    }
+}
+
+fn changed_ms(meta: &std::fs::Metadata) -> u64 {
+    meta.modified()
+        .ok()
+        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |since| since.as_millis() as u64)
+}
+
+// when anything in `dir` was last written. Links are not followed.
+fn newest(dir: &Path) -> u64 {
+    let own = std::fs::symlink_metadata(dir).map_or(0, |meta| changed_ms(&meta));
+    let Ok(found) = std::fs::read_dir(dir) else {
+        return own;
+    };
+
+    found
+        .flatten()
+        .map(|entry| match entry.file_type() {
+            Ok(kind) if kind.is_dir() => newest(&entry.path()),
+            _ => entry.metadata().map_or(0, |meta| changed_ms(&meta)),
+        })
+        .fold(own, u64::max)
+}
+
+// is `kept` a folder heeded made for scratch
+fn ours(kept: &Path) -> bool {
+    std::fs::read_to_string(kept.join(".gitignore"))
+        .is_ok_and(|text| text.lines().next() == SCRATCH_IGNORE.lines().next())
+}
+
+/// Each scratch folder in the checkout at `tree`, and when it was last
+/// written to.
+pub fn scratches(tree: &Path, folder: &str) -> Vec<(PathBuf, u64)> {
+    let kept = tree.join(folder);
+    if !ours(&kept) {
+        return vec![];
+    }
+    let mut all: Vec<(PathBuf, u64)> = std::fs::read_dir(&kept)
+        .map(|found| {
+            found
+                .flatten()
+                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+                .map(|entry| (entry.path(), newest(&entry.path())))
+                .collect()
+        })
+        .unwrap_or_default();
+    all.sort();
+
+    all
+}
+
+/// The scratch of every checkout of the repo whose main one is `main`,
+/// as lines for `heeded streams`.
+pub fn scratch_board(main: &Path, folder: &str) -> Vec<String> {
+    worktrees(main)
+        .iter()
+        .flat_map(|tree| scratches(&tree.root, folder))
+        .map(|(scratch, at)| format!("- {}, last written {}", scratch.display(), minute(at)))
+        .collect()
+}
+
+// throws away every scratch folder in the checkout at `tree` that has
+// gone a week unwritten as of `now`, bar `keep`. Which went.
+fn sweep(tree: &Path, folder: &str, keep: &Path, now: u64) -> Vec<String> {
+    let old = now.saturating_sub(SCRATCH_TTL);
+
+    scratches(tree, folder)
+        .into_iter()
+        .filter(|(other, at)| other != keep && *at < old)
+        .filter(|(other, _)| std::fs::remove_dir_all(other).is_ok())
+        .map(|(other, _)| other.display().to_string())
+        .collect()
+}
+
+/// What `heeded stream read` did, for the command to say.
+pub struct Reads {
+    pub scratch: PathBuf,
+    /// Scratch folders it threw away, each long unwritten.
+    pub swept: Vec<String>,
+}
+
+/// Makes the session that ran the command read only in the checkout at
+/// `tree`: it leaves a pass, which the hook after that command takes. The
+/// session's scratch is `name` under `folder`, made by whoever first
+/// writes there, in a folder that ignores itself. Scratch left by others
+/// and not written to for a week is thrown away.
+pub fn read(tree: &Path, folder: &str, name: Option<&str>) -> Result<Reads, String> {
+    if Path::new(folder).is_absolute() || folder.split('/').any(|part| part == "..") {
+        return Err(format!(
+            "streams.scratch must be a folder inside the repo, not \"{folder}\"."
+        ));
+    }
+    let kept = tree.join(folder);
+    if kept.exists() && !ours(&kept) {
+        return Err(format!(
+            "{} is there already and is not a scratch folder heeded made: it has no \
+.gitignore of heeded's. Everything in a scratch folder is thrown away in time, so heeded \
+will not take one over. Name another with streams.scratch.",
+            kept.display()
+        ));
+    }
+    std::fs::create_dir_all(&kept).map_err(|ex| format!("{}: {ex}", kept.display()))?;
+    create(&kept.join(".gitignore"), SCRATCH_IGNORE);
+
+    let name = slug(name.unwrap_or(&minute(now_ms())));
+    let scratch = kept.join(name);
+    let swept = sweep(tree, folder, &scratch, now_ms());
+
+    if !leave(
+        tree,
+        READ,
+        json!({ "scratch": scratch.display().to_string() }),
+    ) {
+        return Err(format!(
+            "{} is not a checkout heeded can leave a note in: it has no git folder of its own.",
+            tree.display()
+        ));
+    }
+
+    Ok(Reads { scratch, swept })
+}
+
+/// Lets the read-only session that ran the command write again, in the
+/// checkout at `tree`: a pass, as for `read`. Was it left.
+pub fn write(tree: &Path) -> bool {
+    leave(tree, WRITE, json!({}))
 }
 
 // git stops seeing the folder heeded keeps worktrees in, in this clone:
@@ -1086,5 +1265,52 @@ mod tests {
         assert_eq!(count(1, "file"), "1 file");
         assert_eq!(count(0, "move"), "0 moves");
         assert_eq!(both(&files[..3], &files[2..]), vec!["2.txt".to_string()]);
+    }
+
+    #[test]
+    fn scratch_is_swept_once_long_unwritten_and_only_where_heeded_made_it() {
+        let tree = std::env::temp_dir().join(format!("heeded-scratch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tree);
+        let put = |file: &str| {
+            let path = tree.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "x\n").unwrap();
+        };
+        let day = 24 * 60 * 60 * 1000;
+        let names = |found: Vec<(PathBuf, u64)>| -> Vec<String> {
+            found
+                .iter()
+                .map(|(dir, _)| dir.file_name().unwrap().to_string_lossy().into_owned())
+                .collect()
+        };
+
+        put(".scratch/.gitignore");
+        put(".scratch/old/deep/a.txt");
+        put(".scratch/mine/b.txt");
+        put("kept/theirs/c.txt");
+        // a folder with no `.gitignore` of heeded's is not heeded's to
+        // list, nor is one that ignores itself as private notes do
+        assert!(scratches(&tree, ".scratch").is_empty());
+        std::fs::write(tree.join(".scratch/.gitignore"), "*\n").unwrap();
+        assert!(scratches(&tree, ".scratch").is_empty());
+        std::fs::write(tree.join(".scratch/.gitignore"), SCRATCH_IGNORE).unwrap();
+        assert!(scratches(&tree, "kept").is_empty());
+        assert_eq!(names(scratches(&tree, ".scratch")), ["mine", "old"]);
+
+        let mine = tree.join(".scratch").join("mine");
+        let now = now_ms();
+        assert!(sweep(&tree, ".scratch", &mine, now + 6 * day).is_empty());
+        assert!(sweep(&tree, "kept", &mine, now + 8 * day).is_empty());
+        let gone = sweep(&tree, ".scratch", &mine, now + 8 * day);
+        assert_eq!(
+            gone,
+            [tree.join(".scratch").join("old").display().to_string()]
+        );
+        assert_eq!(names(scratches(&tree, ".scratch")), ["mine"]);
+        assert!(tree.join("kept/theirs/c.txt").is_file());
+
+        assert_eq!(scratch_folder(""), ".scratch");
+        assert_eq!(scratch_folder(" tmp/ask/ "), "tmp/ask");
+        let _ = std::fs::remove_dir_all(tree);
     }
 }

@@ -8,6 +8,11 @@ A stream is one line of work in a worktree of its own, with a
 handoff of its own. This makes one ready and moves you into it,
 so the task is done there and the main checkout is left alone.
 
+If the task is only to look or to answer, and nothing is to be
+changed, the heeded:read skill is lighter: no worktree and no
+handoff. A session that is read only and is now asked for a
+change comes here, and stops being read only as it does.
+
 Pick the branch: the name the user gave, or a short kebab-case
 one for the task. To look at someone else's branch, such as a
 pull request, fetch it first (`git fetch <remote>`) and give

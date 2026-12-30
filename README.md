@@ -62,6 +62,8 @@ heeded streams [dir]                # the lines of work under way
 heeded stream start <branch>        # a worktree made ready for a stream
 heeded stream land [name]           # a finished stream into the main branch
 heeded stream close [name]          # end one that is not to be merged
+heeded stream read [name]           # this session only looks: no worktree
+heeded stream write                 # a read-only session writes again
 heeded decision "<title>"           # start the next decision record
 heeded retro --task ... --outcome ... --class ...   # log how a task went
 heeded config                       # step through your settings
@@ -72,6 +74,8 @@ In a session the same things are `/heeded:init`,
 `/heeded:handoff` and `/heeded:retro`. `/heeded:stream` starts a
 line of work in its own worktree, `/heeded:land` merges it back,
 and `/heeded:close` ends one that is not to be merged.
+`/heeded:read` makes a session read only, for questions and the
+like: no worktree and no handoff.
 
 ## What a stamped repo has
 
@@ -198,6 +202,53 @@ A session started in the worktree itself, and not moved there by
 back. It stops there, and the next session in the main checkout
 is asked to finish.
 
+### Read only: a session with no worktree
+
+A stream is more than a question needs. To ask something of the
+repo or its notes, look around, or review what is already checked
+out, make the session read only instead:
+
+```
+/heeded:read
+```
+
+The session runs `heeded stream read`, in whatever checkout it is
+in. There is no worktree, no branch and no handoff. It owes
+nothing so long as it leaves the checkout as it found it. It can
+run beside a session that is writing in the same checkout:
+neither is told to take a worktree, and the writer is judged as
+if it were alone.
+
+What it needs to write, a script or a dump or a draft, goes in a
+scratch folder of its own, `.scratch/<name>/` in that checkout.
+The folder above it ignores itself, so git never sees it and
+nothing in it is work. It is disposable by being there: the next
+`heeded stream read` removes any scratch folder nothing was
+written in for 7 days, and `heeded streams` lists what is left.
+
+Read only is checked, not promised:
+
+- An edit anywhere else in the repo is refused before it is made,
+  and so is a commit.
+- A change that one of its commands makes is found afterwards.
+  The session is refused at stop until the checkout is back as it
+  was. A change that was put back is logged nowhere.
+- What changes at any other time is not its doing. Edit by hand
+  beside it as you like.
+- Beside a writing session there is no telling whose change it
+  was, so it is not held against the reader. It is in the
+  writer's checkout, and the writer's to notice.
+
+When you then ask for a change, the session switches to write:
+`heeded stream write` to go on in the same checkout, or
+`/heeded:stream` for a worktree of its own, which is the one to
+take while another session is writing there. From then on it owes
+a handoff like any session, also for anything it changed while
+read only and had not put back. Scratch stays where it is.
+
+Read only came after 0.21.1. It is tested with hook events played
+back and has not been run in a real session yet.
+
 ### By hand, from start to finish
 
 ```sh
@@ -301,14 +352,17 @@ Step 5 is the same thing by hand.
   for what changed during its own tool calls, and one's handoff
   does not settle the other's work. The second is told to take a
   worktree, because neither can trust a check run over the
-  other's half-done edit.
+  other's half-done edit. A session that is read only does not
+  count as a second: see Read only, above.
 - **A fresh clone has no hidden or private notes.** A session in
   one, such as a cloud session, is not gated: it is one task, and
   its branch is its record.
 - **Under Cursor** nothing says where a session is working, so
   it becomes a stream's at its first edit of a file in the
   worktree, and stops being one at its next move after landing.
-  See Cursor, below.
+  See Cursor, below. Cursor asks heeded before a command and not
+  before an edit, so a read-only session's stray edit is found
+  when it stops and not refused beforehand.
 
 `heeded decision "<title>"` starts a decision record with the
 next number past every branch and worktree, so two streams never
@@ -367,7 +421,7 @@ shows what is in effect in the repo you are in.
   "permission": { "commit": "ask", "push": "ask" },
   "identity": { "name": "", "email": "", "attribution": "any" },
   "checks": { "oracle": "npm run check", "changelog": false, "quiet": [] },
-  "streams": { "worktrees": "" },
+  "streams": { "worktrees": "", "scratch": "" },
   "debug": { "trace": "" },
   "directives": {}
 }
@@ -391,6 +445,10 @@ never need a changelog line, such as test folders.
 `heeded stream start` makes worktrees in. Left empty it is
 `.claude/worktrees` when Claude Code runs the command, which is
 where Claude Code keeps its own, and `.worktrees` otherwise.
+`streams.scratch` is the folder, inside each checkout, that
+read-only sessions write their throwaway files under. Left empty
+it is `.scratch`. heeded only uses a folder it made, and removes
+what is in it in time, so do not name one you keep things in.
 `debug.trace` is read from your own config only, and is described
 under Cursor.
 

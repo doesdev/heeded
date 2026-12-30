@@ -1113,7 +1113,7 @@ fn config_writes_the_user_config_once_and_shows_what_is_in_effect() {
             "permission": { "commit": "ask", "push": "ask" },
             "identity": { "name": global("user.name"), "email": global("user.email"), "attribution": "any" },
             "checks": { "oracle": "npm run check", "changelog": false, "quiet": [] },
-            "streams": { "worktrees": "" },
+            "streams": { "worktrees": "", "scratch": "" },
             "debug": { "trace": "" },
             "directives": {}
         })
@@ -1355,5 +1355,110 @@ fn update_refuses_a_bad_download_and_changes_nothing() {
         ran.stderr.starts_with("Could not reach file:///"),
         "{}",
         ran.stderr
+    );
+}
+
+#[test]
+fn stream_read_gives_a_session_scratch_that_git_never_sees() {
+    let lab = Lab::new("scratch");
+    let repo = lab.repo(false);
+    assert_eq!(lab.bin(&repo, &["init"]).status, 0);
+    let kept = repo.join(".scratch");
+    let scratch = kept.join("how-the-guard-works");
+
+    let ran = lab.bin(&repo, &["stream", "read", "how the guard works"]);
+    assert_eq!(ran.status, 0, "{}", ran.stderr);
+    assert!(ran.stdout.starts_with(&format!(
+        "Read only: this session, in {}.\nScratch: {}\n",
+        repo.display(),
+        scratch.display()
+    )));
+    assert!(ran.stdout.contains("owes no handoff"));
+    assert!(ran.stdout.contains("heeded stream write"));
+    // the folder ignores itself, and a session's own is made by whoever
+    // first writes there
+    let ignore = read(&kept.join(".gitignore"));
+    assert!(ignore.starts_with("# heeded: scratch") && ignore.ends_with("\n*\n"));
+    assert!(!exists(&scratch));
+    assert!(status(&repo).is_empty());
+
+    // with no name it is named for the time
+    let timed = lab.bin(&repo, &["stream", "read"]);
+    let named =
+        regex::Regex::new(r"(?m)^Scratch: .*[/\\]\.scratch[/\\]20\d\d-\d\d-\d\dT\d\d-\d\dZ$");
+    assert!(named.unwrap().is_match(&timed.stdout), "{}", timed.stdout);
+
+    // `heeded streams` lists what has been left, in every checkout
+    assert!(!lab.bin(&repo, &["streams"]).stdout.contains("Scratch"));
+    write(&repo, ".scratch/how-the-guard-works/table.txt", "1\n");
+    assert_eq!(lab.bin(&repo, &["stream", "start", "side"]).status, 0);
+    let tree = repo.join(".worktrees").join("side");
+    let there = lab.bin(&tree, &["stream", "read", "review"]);
+    let theirs = tree.join(".scratch").join("review");
+    assert!(
+        there
+            .stdout
+            .contains(&format!("Scratch: {}\n", theirs.display()))
+    );
+    write(&tree, ".scratch/review/notes.md", "fine\n");
+    let board = lab.bin(&repo, &["streams"]).stdout;
+    assert!(board.contains("Scratch from read-only sessions, thrown away once 7 days unwritten:"));
+    assert!(board.contains(&format!("- {}, last written 20", scratch.display())));
+    assert!(board.contains(&format!("- {}, last written 20", theirs.display())));
+    assert!(status(&repo).is_empty());
+    assert!(git_out(&tree, &["status", "--porcelain"]).is_empty());
+
+    // a folder that is there already and not heeded's is never taken over
+    let marked = |scratch: &str| {
+        write(
+            &repo,
+            MARKER,
+            &json!({ "notes": NOTES, "streams": { "scratch": scratch } }).to_string(),
+        )
+    };
+    // not even the private notes, which ignore themselves the same way
+    write(&repo, "tmp/keep.txt", "keep\n");
+    for theirs in ["tmp", NOTES] {
+        marked(theirs);
+        let taken = lab.bin(&repo, &["stream", "read"]);
+        assert_eq!(taken.status, 1);
+        assert!(taken.stderr.contains("not a scratch folder heeded made"));
+    }
+    assert!(!exists(&repo.join("tmp").join(".gitignore")));
+    marked("../out");
+    assert!(
+        lab.bin(&repo, &["stream", "read"])
+            .stderr
+            .contains("streams.scratch must be a folder inside the repo")
+    );
+    marked("notes/scratch/");
+    let nested = lab.bin(&repo, &["stream", "read", "x"]);
+    let at = repo.join("notes").join("scratch").join("x");
+    assert!(
+        nested
+            .stdout
+            .contains(&format!("Scratch: {}\n", at.display()))
+    );
+
+    // write takes no argument, and both need a stamped repo
+    let back = lab.bin(&repo, &["stream", "write"]);
+    assert_eq!(back.status, 0, "{}", back.stderr);
+    assert!(
+        back.stdout
+            .starts_with("Write: a read-only session that ran this writes in ")
+    );
+    for args in [
+        &["stream", "write", "x"][..],
+        &["stream", "read", "a", "b"][..],
+    ] {
+        let ran = lab.bin(&repo, args);
+        assert_eq!(ran.status, 1);
+        assert!(ran.stderr.contains("heeded stream read [name]"));
+    }
+    let bare = lab.repo(false);
+    assert!(
+        lab.bin(&bare, &["stream", "read"])
+            .stderr
+            .contains("Stamp it with: heeded init")
     );
 }
